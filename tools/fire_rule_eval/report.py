@@ -121,32 +121,137 @@ class Point:
     pos_recall: float
     pos_clips_detected: int
     pos_clips: int
+    neg_events: int = 0
+    pos_events: int = 0
+    median_time_to_alert_s: float | None = None
 
 
-def evaluate(rule: Rule, param: float, clips: list[Clip]) -> Point:
+def apply_debounce(
+    times: np.ndarray,
+    alarms: np.ndarray,
+    detected_debounce_s: float = 0.0,
+    extinguished_debounce_s: float = 0.0,
+) -> tuple[np.ndarray, int, float | None]:
+    """Replays the ``StreamFireDetector`` debounce state machine over ordered check timestamps.
+
+    Mirrors ``StreamFireDetector._handle_fire_detection``: the fire state begins once consecutive
+    alarmed checks span at least ``detected_debounce_s`` and clears once consecutive non-alarmed
+    checks span at least ``extinguished_debounce_s``.
+
+    Args:
+        times: Ordered check timestamps in seconds.
+        alarms: Boolean per-check alarm decisions matching ``times``.
+        detected_debounce_s: Minimum consecutive detection duration in seconds.
+        extinguished_debounce_s: Minimum consecutive clear duration in seconds.
+
+    Returns:
+        ``(in_fire, events, first_alert_t)`` where ``in_fire`` is the boolean state per check,
+        ``events`` counts fire-state entries, and ``first_alert_t`` is the first entry timestamp.
+    """
+    if detected_debounce_s < 0 or extinguished_debounce_s < 0:
+        raise ValueError("debounce durations must be non-negative")
+    if len(times) != len(alarms):
+        raise ValueError("times and alarms must have equal length")
+
+    states = np.zeros(len(alarms), dtype=bool)
+    in_fire = False
+    start_t: float | None = None
+    end_t: float | None = None
+    events = 0
+    first_alert_t: float | None = None
+
+    for idx, (t_val, fired) in enumerate(zip(times, alarms, strict=True)):
+        t = float(t_val)
+        if bool(fired):
+            end_t = None
+            start_t = t if start_t is None else start_t
+            if not in_fire and t - start_t >= detected_debounce_s - 1e-9:
+                in_fire = True
+                start_t = None
+                events += 1
+                first_alert_t = t if first_alert_t is None else first_alert_t
+        else:
+            start_t = None
+            end_t = t if end_t is None else end_t
+            if in_fire and t - end_t >= extinguished_debounce_s - 1e-9:
+                in_fire = False
+                end_t = None
+        states[idx] = in_fire
+    return states, events, first_alert_t
+
+
+def _clip_alarm_states(
+    clip: Clip,
+    rule: Rule,
+    param: float,
+    detected_debounce_s: float = 0.0,
+    extinguished_debounce_s: float = 0.0,
+) -> tuple[np.ndarray, int, float | None]:
+    """Returns per-check debounced states, event count, and first alert timestamp for one clip."""
+    alarm = rule.decide(clip.features, param)
+    if clip.is_positive:
+        return apply_debounce(clip.features["t"], alarm, detected_debounce_s, extinguished_debounce_s)
+    steady = clip.features["first"] == 0
+    if not steady.any():
+        return np.zeros(len(alarm), dtype=bool), 0, None
+    steady_states, events, first_t = apply_debounce(
+        clip.features["t"][steady], alarm[steady], detected_debounce_s, extinguished_debounce_s
+    )
+    if detected_debounce_s == 0.0 and extinguished_debounce_s == 0.0:
+        states = alarm.copy()
+        states[steady] = steady_states
+    else:
+        states = np.zeros(len(alarm), dtype=bool)
+        states[steady] = steady_states
+    return states, events, first_t
+
+
+def evaluate(
+    rule: Rule,
+    param: float,
+    clips: list[Clip],
+    detected_debounce_s: float = 0.0,
+    extinguished_debounce_s: float = 0.0,
+) -> Point:
     """Evaluates one rule at one parameter value over all clips."""
-    neg_alarms = neg_first = neg_checks = neg_clips_alarmed = neg_clips = 0
+    neg_alarms = neg_first = neg_checks = neg_clips_alarmed = neg_clips = neg_events = 0
     hard_alarmed = hard_clips = 0
     recalls: list[float] = []
-    detected = pos_clips = 0
+    ttas: list[float] = []
+    detected = pos_clips = pos_events = 0
     for clip in clips:
         alarm = rule.decide(clip.features, param)
         if clip.is_positive:
             pos_clips += 1
-            recalls.append(float(alarm.mean()))
-            detected += int(alarm.any())
+            states, events, first_t = apply_debounce(clip.features["t"], alarm, detected_debounce_s, extinguished_debounce_s)
+            recalls.append(float(states.mean()))
+            detected += int(states.any())
+            pos_events += events
+            if first_t is not None:
+                ttas.append(first_t - float(clip.features["t"][0]))
         elif clip.label == HARD_NEGATIVE:
             hard_clips += 1
-            hard_alarmed += int((alarm & (clip.features["first"] == 0)).any())
+            steady = clip.features["first"] == 0
+            if steady.any():
+                states, _, _ = apply_debounce(
+                    clip.features["t"][steady], alarm[steady], detected_debounce_s, extinguished_debounce_s
+                )
+                hard_alarmed += int(states.any())
         else:
             neg_clips += 1
             first = clip.features["first"] == 1
-            steady = alarm & ~first
-            neg_alarms += int(steady.sum())
+            steady = ~first
             neg_first += int((alarm & first).sum())
-            neg_checks += int((~first).sum())
-            neg_clips_alarmed += int(steady.any())
+            neg_checks += int(steady.sum())
+            if steady.any():
+                states, events, _ = apply_debounce(
+                    clip.features["t"][steady], alarm[steady], detected_debounce_s, extinguished_debounce_s
+                )
+                neg_alarms += int(states.sum())
+                neg_clips_alarmed += int(states.any())
+                neg_events += events
     recall = float(np.mean(recalls)) if recalls else float("nan")
+    median_tta = float(np.median(ttas)) if ttas else None
     return Point(
         param,
         neg_alarms,
@@ -159,12 +264,20 @@ def evaluate(rule: Rule, param: float, clips: list[Clip]) -> Point:
         recall,
         detected,
         pos_clips,
+        neg_events=neg_events,
+        pos_events=pos_events,
+        median_time_to_alert_s=median_tta,
     )
 
 
-def sweep(rule: Rule, clips: list[Clip]) -> list[Point]:
+def sweep(
+    rule: Rule,
+    clips: list[Clip],
+    detected_debounce_s: float = 0.0,
+    extinguished_debounce_s: float = 0.0,
+) -> list[Point]:
     """Evaluates a rule over its whole parameter grid."""
-    return [evaluate(rule, p, clips) for p in rule.grid]
+    return [evaluate(rule, p, clips, detected_debounce_s, extinguished_debounce_s) for p in rule.grid]
 
 
 def best_safe_point(points: list[Point]) -> Point | None:
@@ -246,49 +359,80 @@ def _usable_rules(clips: list[Clip], rules: tuple[Rule, ...] | list[Rule]) -> li
     return [rule for rule in rules if not (no_reference and rule.name == "flicker_win")]
 
 
-def render_markdown(clips: list[Clip], rules: tuple[Rule, ...] | list[Rule] = RULES) -> str:
+def _format_tta(value: float | None) -> str:
+    """Formats median time to alert in seconds, ``n/a`` when no clip fired."""
+    return "n/a" if value is None else f"{value:.1f}s"
+
+
+def render_markdown(
+    clips: list[Clip],
+    rules: tuple[Rule, ...] | list[Rule] = RULES,
+    detected_debounce_s: float = 0.0,
+    extinguished_debounce_s: float = 0.0,
+) -> str:
     """Builds the full Markdown report."""
     lines: list[str] = []
     pos = [c for c in clips if c.is_positive]
     neg = [c for c in clips if not c.is_positive]
     lines.append(f"Clips: {len(pos)} positive, {len(neg)} negative; checks: {sum(len(c.features['t']) for c in clips)}\n")
+    debounced = detected_debounce_s > 0.0 or extinguished_debounce_s > 0.0
+    if debounced:
+        lines.append(f"Debounce: detected={detected_debounce_s:g}s, extinguished={extinguished_debounce_s:g}s\n")
 
     lines.append("### Best operating point per rule (zero steady-state alarms on target-scene negatives)\n")
     lines.append(
         "Negatives (`neg`) = target scene. Steady-state alarms exclude the first check after a (re)start, reported separately. "
         "`neg_hard` clips are warm/flickering non-fire scenes and are only counted, not used to pick the point.\n"
     )
-    lines.append(
-        "| Rule | Param | Recall | Clips detected | Neg alarms | First-check alarms | Margin | Recall @2x | Hard neg |"
-    )
-    lines.append("|---|---|---|---|---|---|---|---|---|")
+    if debounced:
+        lines.append(
+            "| Rule | Param | Recall | Clips detected | Neg alarms | First-check alarms | Margin | Recall @2x | Hard neg | "
+            "Median TTA | Pos events |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    else:
+        lines.append(
+            "| Rule | Param | Recall | Clips detected | Neg alarms | First-check alarms | Margin | Recall @2x | Hard neg |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|")
     details: dict[str, tuple[Rule, Point]] = {}
     for rule in _usable_rules(clips, rules):
-        points = sweep(rule, clips)
+        points = sweep(rule, clips, detected_debounce_s, extinguished_debounce_s)
         best = best_safe_point(points)
         if best is None:
-            lines.append(f"| {rule.name} | - | no safe point | - | - | - | - | - | - |")
+            empty_tail = " - | - |" if debounced else ""
+            lines.append(f"| {rule.name} | - | no safe point | - | - | - | - | - | - |{empty_tail}")
             continue
         details[rule.name] = (rule, best)
         margin = margin_to_first_false_alarm(best, points)
         margin_text = "no false alarm in grid" if margin is None else f"x{margin:.2f}"
-        lines.append(
+        row = (
             f"| {rule.name} | {best.param:.4g} | {_recall(best.pos_recall)} | {best.pos_clips_detected}/{best.pos_clips} | "
             f"{best.neg_alarm_checks}/{best.neg_checks} | {best.neg_first_alarms}/{best.neg_clips} | {margin_text} | "
             f"{headroom_recall(points, HEADROOM)} | {best.hard_clips_alarmed}/{best.hard_clips} |"
         )
+        if debounced:
+            row += f" {_format_tta(best.median_time_to_alert_s)} | {best.pos_events} |"
+        lines.append(row)
 
     if all("flick_win" in c.features and (c.features["flick_win"] >= 0).all() for c in clips):
         lines.append("")
         lines.append(render_flicker_agreement(clips))
 
     production = next(r for r in RULES if r.name == "deployed")
-    prod = evaluate(production, production.production_value or 0.1, clips)
+    prod = evaluate(
+        production,
+        production.production_value or 0.1,
+        clips,
+        detected_debounce_s,
+        extinguished_debounce_s,
+    )
+    events_note = f"; {prod.neg_events} debounced negative events" if debounced else ""
     lines.append(
         f"\n### Production default (`deployed`, p={production.production_value})\n\n"
         f"Positive recall {_recall(prod.pos_recall)} ({prod.pos_clips_detected}/{prod.pos_clips} clips detected); "
         f"steady-state negative alarms {prod.neg_alarm_checks}/{prod.neg_checks} checks "
-        f"in {prod.neg_clips_alarmed}/{prod.neg_clips} clips; "
+        f"in {prod.neg_clips_alarmed}/{prod.neg_clips} clips{events_note}; "
         f"first-check (colour only) alarms {prod.neg_first_alarms}/{prod.neg_clips} clips; "
         f"hard negatives alarmed {prod.hard_clips_alarmed}/{prod.hard_clips} clips.\n"
     )
@@ -301,7 +445,7 @@ def render_markdown(clips: list[Clip], rules: tuple[Rule, ...] | list[Rule] = RU
         cells = []
         for name in names:
             rule, point = details[name]
-            alarm = rule.decide(clip.features, point.param)
+            alarm, _, _ = _clip_alarm_states(clip, rule, point.param, detected_debounce_s, extinguished_debounce_s)
             cells.append(f"{int(alarm.sum())}/{len(alarm)}")
         lines.append(f"| {clip.name} | {clip.label} | {clip.group} | " + " | ".join(cells) + " |")
     return "\n".join(lines)

@@ -198,17 +198,21 @@ set above):
 | `10` | 6 | 0.30 | 19 s |
 
 Do **not** combine `FIRE_DETECTION_THRESHOLD=0.05` (`frame_fraction`) with a debounce: it detects 5, 4, 2, 0, 0, 0 of 9
-clips for debounce 0, 1, 2, 3, 5, 10 s. The protective value of a debounce could not be measured (the goat data
-contain no isolated single-check alarms), so `0` is not a recommendation either; `1`-`2` with `area_relative` is a
-compromise until December data (#109). A longer `FIRE_EXTINGUISHED_DEBOUNCE_SECONDS` reduces repeated re-entries into
-the fire state. The verifier is a plausible filter but has not been evaluated on these data yet:
+clips for debounce 0, 1, 2, 3, 5, 10 s. On 52 live 2026 Gävle Goat recordings (8.04 h @ `CHECKS_PER_SECOND=1.0`,
+#109/#130/#148), all 4 remaining daytime false alarms under `area_relative` (`0.23`) with the `#148` mosaic mask
+are isolated 1 s checks: **`FIRE_DETECTED_DEBOUNCE_SECONDS=1.0`** gives `0` false events across the full 8.04 h while
+keeping better recall (`0.68`, median `5.5 s` TTA) than `2.0` s (`0.64`, `8.5 s`). Without ignore regions (`raw`), a
+twilight mosaic streak needed `3.0` s for `0` false events. `FIRE_EXTINGUISHED_DEBOUNCE_SECONDS=5.0`–`10.0` consolidates
+brief drops (e.g. a 2 s daytime gap merges into one event). Do not pair `CHECKS_PER_SECOND=0.2` with small debounce
+(`D <= 5.0`), because 5 s spacing turns two adjacent checks into a multi-second event.
 
 ```env
 FIRE_DETECTION_MODE=area_relative
 # Optional (#148): measured 2026 Gävle stream privacy mosaic (34.65% of 1920x1080, specific to the 2026 framing)
 # FIRE_DETECTION_IGNORE_REGIONS=[[0.0,0.9296,1.0,1.0],[0.0,0.6574,0.3656,0.9296],[0.0,0.5324,0.0458,0.6574],[0.6609,0.3917,0.75,0.438],[0.6609,0.438,1.0,0.9296]]
-# D + 1 consecutive alarmed checks; see the table above (1-2 is a compromise)
-FIRE_DETECTED_DEBOUNCE_SECONDS=2.0
+# D + 1 consecutive alarmed checks; 1.0 s gives 0 false events over 8.04 h with #148 (use 3.0 s without ignore regions)
+FIRE_DETECTED_DEBOUNCE_SECONDS=1.0
+FIRE_EXTINGUISHED_DEBOUNCE_SECONDS=5.0
 # Or hybrid_cloud; needs GEMINI__API_KEY
 DETECTION_STRATEGY=hybrid_decision
 ```

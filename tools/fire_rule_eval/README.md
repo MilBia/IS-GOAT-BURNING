@@ -24,6 +24,8 @@ python -m tools.fire_rule_eval extract --manifest manifest.json --out features/ 
 
 # 4. Cheap step, rerun freely: sweep rule parameters and print Markdown tables.
 python -m tools.fire_rule_eval report --manifest manifest.json --features features/
+# Optional (#130): replay production detected / extinguished debounce on top of the stored checks.
+python -m tools.fire_rule_eval report --manifest manifest.json --features features/ --debounce 1.0 --extinguish-debounce 5.0
 ```
 
 ### Temporal flicker (#105, optional)
@@ -81,7 +83,7 @@ Edit the manifest by hand to add `fire_from_s` / `fire_to_s` for positives where
 
 * **Best operating point** = the most sensitive parameter with **zero** alarms on all negative checks.
   Recall is the mean over positive clips of the fraction of checks alarmed (steady state, first check dropped).
-* The production default has `FIRE_DETECTED_DEBOUNCE_SECONDS=0`, so a single alarmed check triggers; hence "zero negative alarms".
+* The code default has `FIRE_DETECTED_DEBOUNCE_SECONDS=0`, so a single alarmed check triggers; pass `--debounce` / `--extinguish-debounce` to replay `StreamFireDetector`'s state machine (including `Median TTA` and event counts).
 * Synthetic positives are proxies. Report them separately from real footage.
 * Small negative sets give optimistic false-positive estimates. Grow the negative pool before changing defaults.
 
