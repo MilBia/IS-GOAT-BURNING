@@ -88,6 +88,7 @@ For the offline `hybrid_edge` verifier (models, CUDA/OpenCL/OpenVINO setup, meas
 | `FIRE_DETECTION_THRESHOLD` | Percentage of frame pixels to trigger fire detection. | `0.1` |
 | `FIRE_DETECTION_MODE` | `frame_fraction` (threshold above) or `area_relative` (recommended for production, see [Production run](#production-run): share of the warm region that is moving; detects small fires). | `frame_fraction` |
 | `AREA_RELATIVE_THRESHOLD` | Share of warm pixels that must be moving in `area_relative` mode (0–1). | `0.23` |
+| `FIRE_DETECTION_IGNORE_REGIONS` | JSON list of normalized `[x1, y1, x2, y2]` rectangles (`0 <= x1 < x2 <= 1`, `0 <= y1 < y2 <= 1`) excluded from the local CV gatekeeper (e.g. a static privacy mosaic, #148). Verifiers and alert frames still receive the full frame. | `[]` |
 | `LOGGING` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). | `"INFO"` |
 | `VIDEO_OUTPUT` | Display the video feed window (for local debugging only). | `false` |
 | `CHECKS_PER_SECOND` | How many times per second to analyze the video. | `1.0` |

@@ -13,6 +13,7 @@ detector based on the application's configuration.
 
 import asyncio
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 import threading
 import time
@@ -23,6 +24,7 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from is_goat_burning.config import IgnoreRegion
 from is_goat_burning.config import settings
 from is_goat_burning.fire_detection.escalation_log import EscalationLog
 from is_goat_burning.fire_detection.escalation_log import get_escalation_log
@@ -54,6 +56,28 @@ _edge_load_failed = False
 # re-read, re-warmed-up and its CUDA session not recreated each time. Only successes are stored.
 _edge_verifier_cache: dict[tuple, EdgeInferenceDetector] = {}
 _edge_verifier_cache_lock = threading.Lock()
+
+
+def _build_keep_mask(height: int, width: int, ignore_regions: Sequence[IgnoreRegion]) -> np.ndarray:
+    """Builds a uint8 keep mask (255 outside ignored rectangles, 0 inside them).
+
+    Args:
+        height: Frame height in pixels.
+        width: Frame width in pixels.
+        ignore_regions: Normalized ``(x1, y1, x2, y2)`` rectangles in ``[0, 1]``.
+
+    Returns:
+        A ``(height, width)`` uint8 mask where non-ignored pixels equal ``MAX_PIXEL_VALUE``.
+    """
+    mask = np.full((height, width), MAX_PIXEL_VALUE, dtype=np.uint8)
+    for x1, y1, x2, y2 in ignore_regions:
+        ix1 = max(0, min(width, round(x1 * width)))
+        iy1 = max(0, min(height, round(y1 * height)))
+        ix2 = max(0, min(width, round(x2 * width)))
+        iy2 = max(0, min(height, round(y2 * height)))
+        if ix1 < ix2 and iy1 < iy2:
+            mask[iy1:iy2, ix1:ix2] = 0
+    return mask
 
 
 def is_fire_by_pixels(
@@ -154,6 +178,7 @@ class CPUFireDetector:
         upper: np.ndarray,
         motion_threshold: int = DEFAULT_MOTION_THRESHOLD,
         relative_threshold: float | None = None,
+        ignore_regions: Sequence[IgnoreRegion] = (),
     ) -> None:
         """Initializes the CPU fire detector.
 
@@ -166,16 +191,86 @@ class CPUFireDetector:
                               detection (0-255). Higher = less sensitive.
             relative_threshold: If set, use the area-relative rule (share of warm
                                 pixels that must be moving) instead of ``margin``.
+            ignore_regions: Optional normalized ``(x1, y1, x2, y2)`` rectangles in ``[0, 1]``
+                            excluded from color/motion detection.
         """
         self.margin = margin
         self.lower = lower
         self.upper = upper
         self.motion_threshold = motion_threshold
         self.relative_threshold = relative_threshold
+        self.ignore_regions: tuple[IgnoreRegion, ...] = tuple(ignore_regions)
         self._previous_frame: np.ndarray | cv2.UMat | None = None
+        self._keep_mask: np.ndarray | cv2.UMat | None = None
+        self._keep_mask_shape: tuple[int, int] | None = None
+        self._keep_mask_is_umat: bool = False
         #: When False the masked "annotated" frame is not built and the input frame is returned instead
         #: (saves ~7 ms per check on a Raspberry Pi 4). Only the debug window (`VIDEO_OUTPUT`) needs the real one.
         self.annotate: bool = True
+
+    def _get_keep_mask(self, shape: tuple[int, int], *, is_umat: bool) -> np.ndarray | cv2.UMat:
+        """Returns the cached keep mask for ``shape`` and device mode, rebuilding if needed.
+
+        Args:
+            shape: ``(height, width)`` of the current frame.
+            is_umat: Whether the frame is an OpenCL ``cv2.UMat``.
+
+        Returns:
+            A ``uint8`` keep mask matching the frame shape and device.
+        """
+        if self._keep_mask is None or self._keep_mask_shape != shape or self._keep_mask_is_umat != is_umat:
+            mask_np = _build_keep_mask(shape[0], shape[1], self.ignore_regions)
+            self._keep_mask = cv2.UMat(mask_np) if is_umat else mask_np
+            self._keep_mask_shape = shape
+            self._keep_mask_is_umat = is_umat
+        return self._keep_mask
+
+    def _compute_motion_mask(
+        self,
+        current_gray: np.ndarray | cv2.UMat,
+        color_mask: np.ndarray | cv2.UMat,
+        *,
+        is_umat: bool,
+    ) -> np.ndarray | cv2.UMat:
+        """Computes the binary motion mask relative to the previous frame and updates the baseline.
+
+        Args:
+            current_gray: Current grayscale frame.
+            color_mask: Binary color mask (used only to allocate an empty on-device ``UMat`` on reset).
+            is_umat: Whether the frame is an OpenCL ``cv2.UMat``.
+
+        Returns:
+            Binary motion mask (all zeros on the first frame or after a resolution change).
+        """
+        frame_diff = None
+        if self._previous_frame is not None:
+            if is_umat:
+                # OpenCL path: UMat doesn't expose shape/size directly in Python without .get()
+                # so we rely on try-except to catch resolution mismatches.
+                try:
+                    frame_diff = cv2.absdiff(current_gray, self._previous_frame)
+                except cv2.error:
+                    self._logger.warning("Resolution change detected or frame mismatch (OpenCL), resetting motion baseline")
+                    self._previous_frame = None
+            elif self._previous_frame.shape != current_gray.shape:
+                self._logger.warning("Resolution change detected (CPU), resetting motion baseline")
+                self._previous_frame = None
+            else:
+                frame_diff = cv2.absdiff(current_gray, self._previous_frame)
+
+        if self._previous_frame is None:
+            # First frame (or reset): no baseline, so no motion. A colour-only match must not raise an alarm.
+            self._logger.debug("Motion detection initialized (first frame or reset)")
+            if is_umat:
+                # For UMat, create the (empty) motion mask directly on-device.
+                motion_mask = cv2.compare(color_mask, color_mask, cv2.CMP_NE)
+            else:
+                motion_mask = np.zeros_like(current_gray, dtype=np.uint8)
+        else:
+            _, motion_mask = cv2.threshold(frame_diff, self.motion_threshold, MAX_PIXEL_VALUE, cv2.THRESH_BINARY)
+
+        self._previous_frame = current_gray if is_umat else current_gray.copy()
+        return motion_mask
 
     def _detect_logic(self, frame: np.ndarray | cv2.UMat) -> tuple[bool, np.ndarray | cv2.UMat]:
         """Core fire detection logic with temporal motion verification.
@@ -204,46 +299,17 @@ class CPUFireDetector:
         # Step 2: Convert current frame to grayscale for motion detection
         current_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        # Step 3: Create motion mask (empty on the first frame: no baseline, no evidence of motion)
+        # Step 3: Optionally mask ignored regions and compute motion mask
         is_umat = isinstance(frame, cv2.UMat)
+        gray_shape: tuple[int, ...] | None = None
+        if self.ignore_regions:
+            gray_shape = current_gray.get().shape if is_umat else current_gray.shape
+            keep_mask = self._get_keep_mask((gray_shape[0], gray_shape[1]), is_umat=is_umat)
+            color_mask = cv2.bitwise_and(color_mask, keep_mask)
 
-        frame_diff = None
-        if self._previous_frame is not None:
-            if is_umat:
-                # OpenCL path: UMat doesn't expose shape/size directly in Python without .get()
-                # so we rely on try-except to catch resolution mismatches.
-                try:
-                    frame_diff = cv2.absdiff(current_gray, self._previous_frame)
-                except cv2.error:
-                    self._logger.warning("Resolution change detected or frame mismatch (OpenCL), resetting motion baseline")
-                    self._previous_frame = None
-            else:
-                # CPU path: Explicit resolution check for NumPy arrays
-                if self._previous_frame.shape != current_gray.shape:
-                    self._logger.warning("Resolution change detected (CPU), resetting motion baseline")
-                    self._previous_frame = None
-                else:
-                    frame_diff = cv2.absdiff(current_gray, self._previous_frame)
+        motion_mask = self._compute_motion_mask(current_gray, color_mask, is_umat=is_umat)
 
-        if self._previous_frame is None:
-            # First frame (or reset): no baseline, so no motion. A colour-only match must not raise an alarm.
-            self._logger.debug("Motion detection initialized (first frame or reset)")
-            if is_umat:
-                # For UMat, create the (empty) motion mask directly on-device.
-                motion_mask = cv2.compare(color_mask, color_mask, cv2.CMP_NE)
-            else:
-                motion_mask = np.zeros_like(current_gray, dtype=np.uint8)
-        else:
-            # Threshold to create binary motion mask using the pre-computed frame_diff
-            _, motion_mask = cv2.threshold(frame_diff, self.motion_threshold, MAX_PIXEL_VALUE, cv2.THRESH_BINARY)
-
-        # Step 4: Store current grayscale for next frame comparison, keeping it on-device for UMat
-        if is_umat:
-            self._previous_frame = current_gray
-        else:
-            self._previous_frame = current_gray.copy()
-
-        # Step 5: Combine color and motion masks
+        # Step 4: Combine color and motion masks
         final_mask = cv2.bitwise_and(color_mask, motion_mask)
 
         # Count pixels matching both color AND motion criteria
@@ -253,7 +319,8 @@ class CPUFireDetector:
         if self.relative_threshold is not None:
             warm = cv2.countNonZero(color_mask)
             # Per frame, so a mid-stream resolution change cannot leave a stale area behind.
-            gray_shape = current_gray.get().shape if is_umat else current_gray.shape
+            if gray_shape is None:
+                gray_shape = current_gray.get().shape if is_umat else current_gray.shape
             frame_area = gray_shape[0] * gray_shape[1]
         is_fire = is_fire_by_pixels(no_red, warm, self.margin, self.relative_threshold, frame_area)
         self._logger.debug("Detection result: pixels=%d, warm=%d, margin=%d, fire=%s", no_red, warm, self.margin, is_fire)
@@ -286,6 +353,7 @@ class CUDAFireDetector:
         upper: np.ndarray,
         motion_threshold: int = DEFAULT_MOTION_THRESHOLD,
         relative_threshold: float | None = None,
+        ignore_regions: Sequence[IgnoreRegion] = (),
     ) -> None:
         """Initializes the CUDA fire detector.
 
@@ -298,12 +366,15 @@ class CUDAFireDetector:
                               detection (0-255). Higher = less sensitive.
             relative_threshold: If set, use the area-relative rule (share of warm
                                 pixels that must be moving) instead of ``margin``.
+            ignore_regions: Optional normalized ``(x1, y1, x2, y2)`` rectangles in ``[0, 1]``
+                            excluded from color/motion detection.
         """
         self.margin = margin
         self.lower = lower
         self.upper = upper
         self.motion_threshold = motion_threshold
         self.relative_threshold = relative_threshold
+        self.ignore_regions: tuple[IgnoreRegion, ...] = tuple(ignore_regions)
         self.base_bound_set: bool = False
         self.lower_channel: list[cv2.cuda.GpuMat] = []
         self.upper_channel: list[cv2.cuda.GpuMat] = []
@@ -312,6 +383,7 @@ class CUDAFireDetector:
         )
         self._last_frame_size: tuple[int, int] | None = None
         self._previous_frame_gpu: cv2.cuda.GpuMat | None = None
+        self._keep_mask_gpu: cv2.cuda.GpuMat | None = None
 
     def _create_lower_upper_masks(self, channel: cv2.cuda.GpuMat) -> None:
         """Pre-allocates GpuMat masks for the HSV color range bounds.
@@ -367,6 +439,13 @@ class CUDAFireDetector:
             self.lower_channel.clear()
             self.upper_channel.clear()
             self._create_lower_upper_masks(h)
+            if self.ignore_regions:
+                width, height = h.size()
+                keep_mask_gpu = cv2.cuda.GpuMat()
+                keep_mask_gpu.upload(_build_keep_mask(height, width, self.ignore_regions))
+                self._keep_mask_gpu = keep_mask_gpu
+            else:
+                self._keep_mask_gpu = None
             self.base_bound_set = True
             self._last_frame_size = h.size()
 
@@ -382,6 +461,8 @@ class CUDAFireDetector:
         # Combine the individual channel masks for color detection
         color_mask_gpu = cv2.cuda.bitwise_and(in_range_h, in_range_s)
         color_mask_gpu = cv2.cuda.bitwise_and(color_mask_gpu, in_range_v)
+        if self._keep_mask_gpu is not None:
+            color_mask_gpu = cv2.cuda.bitwise_and(color_mask_gpu, self._keep_mask_gpu)
 
         # --- Motion Detection ---
         current_gray_gpu = cv2.cuda.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -830,6 +911,7 @@ def _create_local_detector(
     use_open_cl: bool | None = None,
     use_cuda: bool | None = None,
     motion_threshold: int | None = None,
+    ignore_regions: Sequence[IgnoreRegion] | None = None,
 ) -> CPUFireDetector | CUDAFireDetector | OpenCLFireDetector:
     """Creates a local CV-based fire detector based on hardware settings.
 
@@ -843,6 +925,8 @@ def _create_local_detector(
                   the global `settings.cuda`.
         motion_threshold: The pixel intensity change threshold for motion
                           detection. If None, uses `settings.motion_detection_threshold`.
+        ignore_regions: Optional normalized ``(x1, y1, x2, y2)`` rectangles in ``[0, 1]``
+                        to exclude from local detection. If None, uses ``settings.fire_detection_ignore_regions``.
 
     Returns:
         A CPU, CUDA, or OpenCL fire detector instance.
@@ -850,16 +934,17 @@ def _create_local_detector(
     should_use_open_cl = settings.open_cl if use_open_cl is None else use_open_cl
     should_use_cuda = settings.cuda if use_cuda is None else use_cuda
     threshold = settings.motion_detection_threshold if motion_threshold is None else motion_threshold
+    regions = settings.fire_detection_ignore_regions if ignore_regions is None else ignore_regions
 
     relative_threshold: float | None = None
     if settings.fire_detection_mode == "area_relative":
         relative_threshold = settings.area_relative_threshold
 
     if should_use_cuda:
-        return CUDAFireDetector(margin, lower, upper, threshold, relative_threshold)
+        return CUDAFireDetector(margin, lower, upper, threshold, relative_threshold, ignore_regions=regions)
     if should_use_open_cl:
-        return OpenCLFireDetector(margin, lower, upper, threshold, relative_threshold)
-    return CPUFireDetector(margin, lower, upper, threshold, relative_threshold)
+        return OpenCLFireDetector(margin, lower, upper, threshold, relative_threshold, ignore_regions=regions)
+    return CPUFireDetector(margin, lower, upper, threshold, relative_threshold, ignore_regions=regions)
 
 
 def clear_edge_verifier_cache() -> None:

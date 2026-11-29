@@ -6,6 +6,7 @@ validators to ensure that the configuration is consistent and complete.
 """
 
 from enum import StrEnum
+import math
 import os
 from pathlib import Path
 from typing import Annotated
@@ -43,6 +44,7 @@ def _clean_message_str(v: str) -> str:
 
 
 CleanedMessage = Annotated[str, AfterValidator(_clean_message_str)]
+IgnoreRegion = tuple[float, float, float, float]
 
 
 class EmailSettings(BaseModel):
@@ -378,6 +380,10 @@ class Settings(BaseSettings):
         default="frame_fraction", validation_alias="FIRE_DETECTION_MODE"
     )
     area_relative_threshold: float = Field(default=0.23, gt=0.0, le=1.0, validation_alias="AREA_RELATIVE_THRESHOLD")
+    fire_detection_ignore_regions: list[IgnoreRegion] = Field(
+        default_factory=list,
+        validation_alias="FIRE_DETECTION_IGNORE_REGIONS",
+    )
     verifier_cooldown_seconds: float = Field(default=60.0, ge=0.0, validation_alias="VERIFIER_COOLDOWN_SECONDS")
     verifier_max_calls_per_hour: int = Field(default=0, ge=0, validation_alias="VERIFIER_MAX_CALLS_PER_HOUR")
     verifier_failure_policy: Literal["alert_unverified", "suppress"] = Field(
@@ -432,6 +438,30 @@ class Settings(BaseSettings):
         if v == "hybrid":
             return "hybrid_cloud"
         return v
+
+    @field_validator("fire_detection_ignore_regions")
+    @classmethod
+    def check_ignore_regions(cls, regions: list[IgnoreRegion]) -> list[IgnoreRegion]:
+        """Validates normalized ``(x1, y1, x2, y2)`` ignore-region rectangles.
+
+        Args:
+            regions: List of normalized bounding boxes in ``[0, 1]``.
+
+        Returns:
+            The validated list of regions.
+
+        Raises:
+            ValueError: If any coordinate is non-finite or out of ``[0, 1]``, if
+                ``x1 >= x2`` or ``y1 >= y2``, or if a single rectangle covers the whole frame.
+        """
+        for idx, (x1, y1, x2, y2) in enumerate(regions):
+            if not all(math.isfinite(coord) for coord in (x1, y1, x2, y2)):
+                raise ValueError(f"FIRE_DETECTION_IGNORE_REGIONS[{idx}] coordinates must be finite")
+            if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+                raise ValueError(f"FIRE_DETECTION_IGNORE_REGIONS[{idx}] must satisfy 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1")
+            if x1 == 0.0 and y1 == 0.0 and x2 == 1.0 and y2 == 1.0:
+                raise ValueError("FIRE_DETECTION_IGNORE_REGIONS cannot cover the entire frame (0, 0, 1, 1)")
+        return regions
 
     @model_validator(mode="after")
     def check_edge_model_path(self) -> Settings:
