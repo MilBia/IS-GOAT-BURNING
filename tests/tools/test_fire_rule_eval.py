@@ -363,4 +363,24 @@ def test_report_with_debounce_filters_single_check_negatives_and_tracks_tta(
     assert rc == 0
     out = capsys.readouterr().out
     assert "Debounce: detected=1s, extinguished=5s" in out
+    assert "Recall (in-fire)" in out
+    assert "Neg in-fire" in out
     assert "Median TTA" in out
+    assert "| neg_spike | neg | g |" in out
+    assert "0/7" in out
+
+    # Non-debounced per-clip negative counts must also use the steady-check denominator (7, not 8).
+    raw_report = render_markdown(clips)
+    raw_neg_row = next(line for line in raw_report.splitlines() if "| neg_spike |" in line)
+    assert "0/7" in raw_neg_row or "2/7" in raw_neg_row
+    assert "/8" not in raw_neg_row
+
+
+def test_report_cli_rejects_negative_debounce() -> None:
+    """Negative --debounce or --extinguish-debounce fails cleanly via argparse (SystemExit)."""
+    with pytest.raises(SystemExit) as exc_info:
+        main(["report", "--manifest", "m.json", "--features", "f", "--debounce", "-0.5"])
+    assert exc_info.value.code != 0
+    with pytest.raises(SystemExit) as exc_info_ext:
+        main(["report", "--manifest", "m.json", "--features", "f", "--extinguish-debounce", "nan"])
+    assert exc_info_ext.value.code != 0

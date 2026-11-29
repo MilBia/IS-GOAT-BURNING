@@ -132,10 +132,19 @@ def _cmd_synth(args: argparse.Namespace) -> int:
     return 0
 
 
+def _non_negative_float(raw: str) -> float:
+    """Argparse type parser requiring a finite non-negative float."""
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not np.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite non-negative number: {raw!r}")
+    return value
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
     """Prints the Markdown report."""
-    if args.debounce < 0 or args.extinguish_debounce < 0:
-        raise ValueError("--debounce and --extinguish-debounce must be non-negative")
     flicker_dir = Path(args.flicker) if args.flicker else None
     clips = load_clips(Path(args.manifest), Path(args.features), flicker_dir)
     if not clips:
@@ -207,13 +216,13 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--flicker", help="directory from the `flicker` command; adds the flicker rules")
     report.add_argument(
         "--debounce",
-        type=float,
+        type=_non_negative_float,
         default=0.0,
         help="FIRE_DETECTED_DEBOUNCE_SECONDS to replay over steady checks (default 0.0)",
     )
     report.add_argument(
         "--extinguish-debounce",
-        type=float,
+        type=_non_negative_float,
         default=0.0,
         help="FIRE_EXTINGUISHED_DEBOUNCE_SECONDS to replay over steady checks (default 0.0)",
     )

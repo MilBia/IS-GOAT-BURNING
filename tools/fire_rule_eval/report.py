@@ -126,6 +126,31 @@ class Point:
     median_time_to_alert_s: float | None = None
 
 
+def _step_debounce(
+    t: float,
+    fired: bool,
+    in_fire: bool,
+    start_t: float | None,
+    end_t: float | None,
+    detected_debounce_s: float,
+    extinguished_debounce_s: float,
+) -> tuple[bool, float | None, float | None, bool]:
+    """Advances the single-step debounce state machine 1:1 with ``StreamFireDetector._handle_fire_detection``."""
+    if fired:
+        if in_fire:
+            return True, None, None, False
+        start_t = t if start_t is None else start_t
+        if t - start_t >= detected_debounce_s - 1e-9:
+            return True, None, None, True
+        return False, start_t, None, False
+    if not in_fire:
+        return False, None, None, False
+    end_t = t if end_t is None else end_t
+    if t - end_t >= extinguished_debounce_s - 1e-9:
+        return False, None, None, False
+    return True, None, end_t, False
+
+
 def apply_debounce(
     times: np.ndarray,
     alarms: np.ndarray,
@@ -162,20 +187,18 @@ def apply_debounce(
 
     for idx, (t_val, fired) in enumerate(zip(times, alarms, strict=True)):
         t = float(t_val)
-        if bool(fired):
-            end_t = None
-            start_t = t if start_t is None else start_t
-            if not in_fire and t - start_t >= detected_debounce_s - 1e-9:
-                in_fire = True
-                start_t = None
-                events += 1
-                first_alert_t = t if first_alert_t is None else first_alert_t
-        else:
-            start_t = None
-            end_t = t if end_t is None else end_t
-            if in_fire and t - end_t >= extinguished_debounce_s - 1e-9:
-                in_fire = False
-                end_t = None
+        in_fire, start_t, end_t, entered = _step_debounce(
+            t,
+            bool(fired),
+            in_fire,
+            start_t,
+            end_t,
+            detected_debounce_s,
+            extinguished_debounce_s,
+        )
+        if entered:
+            events += 1
+            first_alert_t = t if first_alert_t is None else first_alert_t
         states[idx] = in_fire
     return states, events, first_alert_t
 
@@ -187,23 +210,14 @@ def _clip_alarm_states(
     detected_debounce_s: float = 0.0,
     extinguished_debounce_s: float = 0.0,
 ) -> tuple[np.ndarray, int, float | None]:
-    """Returns per-check debounced states, event count, and first alert timestamp for one clip."""
+    """Returns steady-check states (full fire window for positives), event count, and first alert timestamp."""
     alarm = rule.decide(clip.features, param)
     if clip.is_positive:
         return apply_debounce(clip.features["t"], alarm, detected_debounce_s, extinguished_debounce_s)
     steady = clip.features["first"] == 0
     if not steady.any():
-        return np.zeros(len(alarm), dtype=bool), 0, None
-    steady_states, events, first_t = apply_debounce(
-        clip.features["t"][steady], alarm[steady], detected_debounce_s, extinguished_debounce_s
-    )
-    if detected_debounce_s == 0.0 and extinguished_debounce_s == 0.0:
-        states = alarm.copy()
-        states[steady] = steady_states
-    else:
-        states = np.zeros(len(alarm), dtype=bool)
-        states[steady] = steady_states
-    return states, events, first_t
+        return np.zeros(0, dtype=bool), 0, None
+    return apply_debounce(clip.features["t"][steady], alarm[steady], detected_debounce_s, extinguished_debounce_s)
 
 
 def evaluate(
@@ -386,8 +400,12 @@ def render_markdown(
     )
     if debounced:
         lines.append(
-            "| Rule | Param | Recall | Clips detected | Neg alarms | First-check alarms | Margin | Recall @2x | Hard neg | "
-            "Median TTA | Pos events |"
+            "With debounce active, `Recall (in-fire)` and `Neg in-fire` count checks in the fire state "
+            "(including `--extinguish-debounce` hold time), not raw per-check alarms.\n"
+        )
+        lines.append(
+            "| Rule | Param | Recall (in-fire) | Clips detected | Neg in-fire | First-check alarms | Margin | "
+            "Recall @2x | Hard neg | Median TTA | Pos events |"
         )
         lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
     else:
@@ -437,7 +455,11 @@ def render_markdown(
         f"hard negatives alarmed {prod.hard_clips_alarmed}/{prod.hard_clips} clips.\n"
     )
 
-    lines.append("### Per-clip detection (checks alarmed / checks) at each rule's best safe point\n")
+    per_clip_kind = "in-fire steady checks" if debounced else "steady checks alarmed"
+    lines.append(
+        f"### Per-clip detection ({per_clip_kind} / steady checks; "
+        "full fire window for positives) at each rule's best safe point\n"
+    )
     names = list(details)
     lines.append("| Clip | Label | Group | " + " | ".join(names) + " |")
     lines.append("|---|---|---|" + "---|" * len(names))
