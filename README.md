@@ -184,11 +184,11 @@ Pick **one** of the two decision rules (they use different parameters). `area_re
 | `frame_fraction` (default) | `FIRE_DETECTION_THRESHOLD=0.05` | 6/11 real clips, 0 steady-state alarms on the goat |
 | `area_relative` | `FIRE_DETECTION_MODE=area_relative` (uses `AREA_RELATIVE_THRESHOLD`, default `0.23`; `FIRE_DETECTION_THRESHOLD` is ignored) | 9/11 real clips, 0 steady-state alarms on the goat |
 
-Then consider a debounce and, preferably, a verifier. A debounce `D` needs `D + 1` consecutive alarmed checks at
-`CHECKS_PER_SECOND=1` (3 s means 4 checks) and **costs recall** (#130, `area_relative`, measured on the narrow data
-set above):
+Then consider a debounce and, preferably, a verifier. In the #137 replay below (`area_relative`,
+`CHECKS_PER_SECOND=1`, `FIRE_EXTINGUISHED_DEBOUNCE_SECONDS=5`), a nominal debounce `D` needed `D + 1` consecutive alarmed
+checks on ideal video timestamps, and recall counts `in-fire` state checks (including the 5 s hold period):
 
-| `FIRE_DETECTED_DEBOUNCE_SECONDS` | Real clips detected (of 9) | Recall | Median time to alert |
+| `FIRE_DETECTED_DEBOUNCE_SECONDS` | Real clips detected (of 9) | Recall (`in-fire`, `E=5 s`) | Median time to alert |
 | --- | --- | --- | --- |
 | `0` | 8 | 0.74 | 3.5 s |
 | `1` | 8 | 0.68 | 5.5 s |
@@ -198,17 +198,26 @@ set above):
 | `10` | 6 | 0.30 | 19 s |
 
 Do **not** combine `FIRE_DETECTION_THRESHOLD=0.05` (`frame_fraction`) with a debounce: it detects 5, 4, 2, 0, 0, 0 of 9
-clips for debounce 0, 1, 2, 3, 5, 10 s. The protective value of a debounce could not be measured (the goat data
-contain no isolated single-check alarms), so `0` is not a recommendation either; `1`-`2` with `area_relative` is a
-compromise until December data (#109). A longer `FIRE_EXTINGUISHED_DEBOUNCE_SECONDS` reduces repeated re-entries into
-the fire state. The verifier is a plausible filter but has not been evaluated on these data yet:
+clips for debounce 0, 1, 2, 3, 5, 10 s. In production, `StreamFireDetector` compares wall-clock `time.monotonic()`
+(`now - start >= D`, with no tolerance), while fractional-fps throttling, decode jitter, and HLS segment delivery shift
+consecutive check spacing slightly around `1.000 s`: sitting on the exact boundary (`1.0` or `3.0` s) switches randomly
+between `N` and `N + 1` required checks. Pick `D` midway between check intervals — `(N - 1.5) / CHECKS_PER_SECOND` for
+`N` consecutive checks. On 52 live 2026 Gävle Goat recordings (8.04 h @ `CHECKS_PER_SECOND=1.0`, #109/#130/#148), all 4
+remaining daytime false alarms under `area_relative` (`0.23`) with the `#148` mosaic mask are isolated single checks,
+so **`FIRE_DETECTED_DEBOUNCE_SECONDS=0.5`** (= deterministically **2 consecutive checks** at 1 Hz with `±0.5 s` jitter
+margin) gives `0` false events across all 8.04 h while preserving the 2-check recall (`0.68` in-fire, ~5.5 s TTA). Without
+ignore regions (`raw`), a 6-check twilight mosaic streak needed **4 consecutive checks** (`2.5` s).
+`FIRE_EXTINGUISHED_DEBOUNCE_SECONDS=5.0`–`10.0` consolidates brief drops (e.g. a 2 s daytime gap merges into one event).
+Do not pair `CHECKS_PER_SECOND=0.2` with small debounce (`D <= 5.0`), because 5 s spacing turns two adjacent checks into
+a multi-second event.
 
 ```env
 FIRE_DETECTION_MODE=area_relative
 # Optional (#148): measured 2026 Gävle stream privacy mosaic (34.65% of 1920x1080, specific to the 2026 framing)
 # FIRE_DETECTION_IGNORE_REGIONS=[[0.0,0.9296,1.0,1.0],[0.0,0.6574,0.3656,0.9296],[0.0,0.5324,0.0458,0.6574],[0.6609,0.3917,0.75,0.438],[0.6609,0.438,1.0,0.9296]]
-# D + 1 consecutive alarmed checks; see the table above (1-2 is a compromise)
-FIRE_DETECTED_DEBOUNCE_SECONDS=2.0
+# 0.5 s = deterministically 2 consecutive checks at 1 Hz (avoids the 1.0 s monotonic jitter boundary); 2.5 s without ignore regions
+FIRE_DETECTED_DEBOUNCE_SECONDS=0.5
+FIRE_EXTINGUISHED_DEBOUNCE_SECONDS=5.0
 # Or hybrid_cloud; needs GEMINI__API_KEY
 DETECTION_STRATEGY=hybrid_decision
 ```
@@ -388,8 +397,8 @@ FIRE_DETECTION_MODE=area_relative
 AREA_RELATIVE_THRESHOLD=0.23
 # Optional (#148): measured 2026 Gävle stream privacy mosaic (34.65% of 1920x1080, specific to the 2026 framing)
 # FIRE_DETECTION_IGNORE_REGIONS=[[0.0,0.9296,1.0,1.0],[0.0,0.6574,0.3656,0.9296],[0.0,0.5324,0.0458,0.6574],[0.6609,0.3917,0.75,0.438],[0.6609,0.438,1.0,0.9296]]
-# 1 s chosen because the verifier filters false positives (see below)
-FIRE_DETECTED_DEBOUNCE_SECONDS=1.0
+# 0.5 s = deterministically 2 consecutive checks at 1 Hz (avoids the 1.0 s monotonic jitter boundary); verifier filters FP
+FIRE_DETECTED_DEBOUNCE_SECONDS=0.5
 FIRE_EXTINGUISHED_DEBOUNCE_SECONDS=10.0
 
 # Verifier. Measured in E3 (164 frames; the goat frames were all daytime, so night behaviour is unmeasured):

@@ -132,6 +132,17 @@ def _cmd_synth(args: argparse.Namespace) -> int:
     return 0
 
 
+def _non_negative_float(raw: str) -> float:
+    """Argparse type parser requiring a finite non-negative float."""
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not np.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite non-negative number: {raw!r}")
+    return value
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
     """Prints the Markdown report."""
     flicker_dir = Path(args.flicker) if args.flicker else None
@@ -139,7 +150,14 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if not clips:
         print("no clips with features found", file=sys.stderr)
         return 1
-    print(render_markdown(clips, (*RULES, *FLICKER_RULES) if flicker_dir else RULES))
+    print(
+        render_markdown(
+            clips,
+            (*RULES, *FLICKER_RULES) if flicker_dir else RULES,
+            detected_debounce_s=args.debounce,
+            extinguished_debounce_s=args.extinguish_debounce,
+        )
+    )
     return 0
 
 
@@ -196,6 +214,18 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--manifest", required=True)
     report.add_argument("--features", required=True)
     report.add_argument("--flicker", help="directory from the `flicker` command; adds the flicker rules")
+    report.add_argument(
+        "--debounce",
+        type=_non_negative_float,
+        default=0.0,
+        help="FIRE_DETECTED_DEBOUNCE_SECONDS to replay over steady checks (default 0.0)",
+    )
+    report.add_argument(
+        "--extinguish-debounce",
+        type=_non_negative_float,
+        default=0.0,
+        help="FIRE_EXTINGUISHED_DEBOUNCE_SECONDS to replay over steady checks (default 0.0)",
+    )
     report.set_defaults(func=_cmd_report)
 
     add_record_parser(sub)
