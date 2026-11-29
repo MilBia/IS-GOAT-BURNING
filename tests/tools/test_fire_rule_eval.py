@@ -178,3 +178,49 @@ def test_synth_composite_adds_flame_area(tmp_path: Path) -> None:
     feats = extract_features(iter_check_frames(out, ExtractOptions(check_interval_s=1.0)))
     share = feats["warm"] / feats["area"]
     assert 0.02 < float(share.mean()) < 0.1  # close to the requested 5 % (lossy codec, soft edges)
+
+
+def test_extract_features_with_ignore_regions_matches_detector(tmp_path: Path) -> None:
+    """``extract_features`` and ``CPUFireDetector`` must agree when ignore regions are set."""
+    frames = [_frame(20), _frame(200), _frame(20)]  # x=200..280 falls inside [0.5, 0, 1, 1]
+    regions = [(0.5, 0.0, 1.0, 1.0)]
+    feats = extract_features(iter(enumerate(frames)), ignore_regions=regions)
+
+    assert feats["warm"][1] == 0
+    assert feats["wm25"][1] == 0
+
+    detector = CPUFireDetector(
+        margin=0,
+        lower=DEFAULT_LOWER_HSV_FIRE,
+        upper=DEFAULT_UPPER_HSV_FIRE,
+        motion_threshold=25,
+        relative_threshold=0.23,
+        ignore_regions=regions,
+    )
+    detector_results = [bool((detector._detect_logic(f))[0]) for f in frames]
+    rule_results = RULES_BY_NAME["area_relative"].decide(feats, 0.23).tolist()
+    assert detector_results == [False, False, True]
+    assert rule_results == detector_results
+
+    # Also verify CLI --ignore-regions parses, validates, and writes masked features.
+    vid_dir = tmp_path / "vids"
+    vid_dir.mkdir()
+    _write_video(vid_dir / "right_only.mp4", [_frame(200, width=60) for _ in range(10)])
+    manifest, feats_dir = tmp_path / "manifest.json", tmp_path / "feats"
+    assert main(["scan", "--dir", str(vid_dir), "--label", "neg", "--group", "g", "--manifest", str(manifest)]) == 0
+    assert (
+        main(
+            [
+                "extract",
+                "--manifest",
+                str(manifest),
+                "--out",
+                str(feats_dir),
+                "--ignore-regions",
+                "[[0.5, 0.0, 1.0, 1.0]]",
+            ]
+        )
+        == 0
+    )
+    stored = np.load(feats_dir / "g__right_only.npz")
+    assert (stored["warm"] == 0).all()

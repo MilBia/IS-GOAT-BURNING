@@ -11,6 +11,8 @@ import time
 import cv2
 import numpy as np
 
+from is_goat_burning.config import IgnoreRegion
+from is_goat_burning.config import Settings
 from tools.fire_rule_eval.features import ExtractOptions
 from tools.fire_rule_eval.features import extract_features
 from tools.fire_rule_eval.features import iter_check_frames
@@ -44,12 +46,28 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_ignore_regions(raw: str | None) -> list[IgnoreRegion]:
+    """Parses and validates ``--ignore-regions`` JSON using ``Settings.check_ignore_regions``."""
+    if not raw:
+        return []
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        raise ValueError("--ignore-regions must be a JSON list of [x1, y1, x2, y2] rectangles")
+    regions: list[IgnoreRegion] = []
+    for idx, rect in enumerate(parsed):
+        if not isinstance(rect, list | tuple) or len(rect) != 4:
+            raise ValueError(f"--ignore-regions[{idx}] must have 4 coordinates [x1, y1, x2, y2]")
+        regions.append((float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])))
+    return Settings.check_ignore_regions(regions)
+
+
 def _cmd_extract(args: argparse.Namespace) -> int:
     """Extracts per-check features for every clip in the manifest."""
     manifest = json.loads(Path(args.manifest).read_text())
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     options = ExtractOptions(args.interval, args.start, args.max_checks, args.scale)
+    ignore_regions = _parse_ignore_regions(args.ignore_regions)
     for entry in manifest["clips"]:
         if args.only and entry["name"] not in args.only:
             continue
@@ -60,7 +78,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
             print(f"{entry['name']}: video missing, skipped", flush=True)
             continue
         started = time.time()
-        features = extract_features(iter_check_frames(Path(entry["path"]), options))
+        features = extract_features(iter_check_frames(Path(entry["path"]), options), ignore_regions=ignore_regions)
         np.savez_compressed(target, **features)
         print(f"{entry['name']}: {len(features['t'])} checks in {time.time() - started:.0f}s", flush=True)
     return 0
@@ -144,6 +162,11 @@ def build_parser() -> argparse.ArgumentParser:
     extract.add_argument("--start", type=float, default=0.0)
     extract.add_argument("--max-checks", type=int, default=None)
     extract.add_argument("--scale", type=float, default=1.0, help="resize factor; 1.0 keeps production parity")
+    extract.add_argument(
+        "--ignore-regions",
+        default=None,
+        help="JSON list of normalized [x1, y1, x2, y2] rectangles excluded from colour matching (#148)",
+    )
     extract.add_argument("--only", nargs="*")
     extract.add_argument("--skip-existing", action="store_true")
     extract.set_defaults(func=_cmd_extract)

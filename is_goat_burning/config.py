@@ -5,7 +5,9 @@ that is loaded from environment variables and `.env` files. It includes custom
 validators to ensure that the configuration is consistent and complete.
 """
 
+from collections.abc import Sequence
 from enum import StrEnum
+import itertools
 import math
 import os
 from pathlib import Path
@@ -45,6 +47,41 @@ def _clean_message_str(v: str) -> str:
 
 CleanedMessage = Annotated[str, AfterValidator(_clean_message_str)]
 IgnoreRegion = tuple[float, float, float, float]
+
+MAX_IGNORE_COVERAGE = 0.99
+WARN_IGNORE_COVERAGE = 0.50
+
+
+def ignore_regions_coverage(regions: Sequence[IgnoreRegion]) -> float:
+    """Computes the exact fraction of the normalized ``[0, 1]^2`` frame covered by ``regions``.
+
+    Args:
+        regions: Normalized ``(x1, y1, x2, y2)`` rectangles with ``0 <= x1 < x2 <= 1`` and ``0 <= y1 < y2 <= 1``.
+
+    Returns:
+        Union area fraction in ``[0.0, 1.0]``.
+    """
+    if not regions:
+        return 0.0
+    xs = sorted({coord for x1, _, x2, _ in regions for coord in (x1, x2)})
+    total = 0.0
+    for x_left, x_right in itertools.pairwise(xs):
+        dx = x_right - x_left
+        if dx <= 0.0:
+            continue
+        intervals = sorted((y1, y2) for x1, y1, x2, y2 in regions if x1 <= x_left and x2 >= x_right)
+        covered_y = 0.0
+        cur_start = -1.0
+        cur_end = -1.0
+        for y1, y2 in intervals:
+            if y1 > cur_end:
+                covered_y += max(0.0, cur_end - cur_start)
+                cur_start, cur_end = y1, y2
+            elif y2 > cur_end:
+                cur_end = y2
+        covered_y += max(0.0, cur_end - cur_start)
+        total += dx * covered_y
+    return min(1.0, max(0.0, total))
 
 
 class EmailSettings(BaseModel):
@@ -452,15 +489,19 @@ class Settings(BaseSettings):
 
         Raises:
             ValueError: If any coordinate is non-finite or out of ``[0, 1]``, if
-                ``x1 >= x2`` or ``y1 >= y2``, or if a single rectangle covers the whole frame.
+                ``x1 >= x2`` or ``y1 >= y2``, or if the union covers ``>= MAX_IGNORE_COVERAGE`` of the frame.
         """
         for idx, (x1, y1, x2, y2) in enumerate(regions):
             if not all(math.isfinite(coord) for coord in (x1, y1, x2, y2)):
                 raise ValueError(f"FIRE_DETECTION_IGNORE_REGIONS[{idx}] coordinates must be finite")
             if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
                 raise ValueError(f"FIRE_DETECTION_IGNORE_REGIONS[{idx}] must satisfy 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1")
-            if x1 == 0.0 and y1 == 0.0 and x2 == 1.0 and y2 == 1.0:
-                raise ValueError("FIRE_DETECTION_IGNORE_REGIONS cannot cover the entire frame (0, 0, 1, 1)")
+        coverage = ignore_regions_coverage(regions)
+        if coverage >= MAX_IGNORE_COVERAGE:
+            raise ValueError(
+                f"FIRE_DETECTION_IGNORE_REGIONS covers {coverage * 100:.1f}% of the frame "
+                f"(limit < {MAX_IGNORE_COVERAGE * 100:.0f}%)"
+            )
         return regions
 
     @model_validator(mode="after")

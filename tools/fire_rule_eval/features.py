@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from is_goat_burning.config import IgnoreRegion
 from is_goat_burning.fire_detection.detector_core import DEFAULT_LOWER_HSV_FIRE
 from is_goat_burning.fire_detection.detector_core import DEFAULT_UPPER_HSV_FIRE
 from is_goat_burning.fire_detection.detectors import GAUSSIAN_BLUR_KERNEL_SIZE
 from is_goat_burning.fire_detection.detectors import GAUSSIAN_BLUR_SIGMA_X
 from is_goat_burning.fire_detection.detectors import MAX_PIXEL_VALUE
+from is_goat_burning.fire_detection.detectors import _build_keep_mask
 
 MOTION_THRESHOLDS = (15, 25, 40)
 TILE_GRID = (8, 4)  # (columns, rows)
@@ -116,7 +119,10 @@ def _tile_fractions(mask: np.ndarray) -> np.ndarray:
     return frac.reshape(-1)
 
 
-def extract_features(frames: Iterator[tuple[float, np.ndarray]]) -> dict[str, np.ndarray]:
+def extract_features(
+    frames: Iterator[tuple[float, np.ndarray]],
+    ignore_regions: Sequence[IgnoreRegion] = (),
+) -> dict[str, np.ndarray]:
     """Computes per-check features from a stream of sampled frames.
 
     The first check of a stream has no previous frame; production used to treat every pixel as moving
@@ -124,6 +130,8 @@ def extract_features(frames: Iterator[tuple[float, np.ndarray]]) -> dict[str, np
 
     Args:
         frames: Iterator of ``(time_s, frame)`` pairs.
+        ignore_regions: Optional normalized ``(x1, y1, x2, y2)`` rectangles excluded from ``color`` matching
+            ``CPUFireDetector``.
 
     Returns:
         A mapping of feature name to a NumPy array with one row per check.
@@ -133,11 +141,19 @@ def extract_features(frames: Iterator[tuple[float, np.ndarray]]) -> dict[str, np
     history: deque[np.ndarray] = deque(maxlen=AVERAGE_WINDOW_CHECKS)
     dilate_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (WHITE_NEIGHBOURHOOD, WHITE_NEIGHBOURHOOD))
     tiles = TILE_GRID[0] * TILE_GRID[1]
+    keep_mask: np.ndarray | None = None
+    keep_mask_shape: tuple[int, int] | None = None
 
     for t, frame in frames:
         blur = cv2.GaussianBlur(frame, GAUSSIAN_BLUR_KERNEL_SIZE, GAUSSIAN_BLUR_SIGMA_X)
         hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
         color = cv2.inRange(hsv, DEFAULT_LOWER_HSV_FIRE, DEFAULT_UPPER_HSV_FIRE)
+        if ignore_regions:
+            shape = (frame.shape[0], frame.shape[1])
+            if keep_mask is None or keep_mask_shape != shape:
+                keep_mask = _build_keep_mask(shape[0], shape[1], ignore_regions)
+                keep_mask_shape = shape
+            color = cv2.bitwise_and(color, keep_mask)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         area = frame.shape[0] * frame.shape[1]
         warm = cv2.countNonZero(color)

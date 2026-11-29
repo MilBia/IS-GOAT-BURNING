@@ -88,7 +88,7 @@ For the offline `hybrid_edge` verifier (models, CUDA/OpenCL/OpenVINO setup, meas
 | `FIRE_DETECTION_THRESHOLD` | Percentage of frame pixels to trigger fire detection. | `0.1` |
 | `FIRE_DETECTION_MODE` | `frame_fraction` (threshold above) or `area_relative` (recommended for production, see [Production run](#production-run): share of the warm region that is moving; detects small fires). | `frame_fraction` |
 | `AREA_RELATIVE_THRESHOLD` | Share of warm pixels that must be moving in `area_relative` mode (0–1). | `0.23` |
-| `FIRE_DETECTION_IGNORE_REGIONS` | JSON list of normalized `[x1, y1, x2, y2]` rectangles (`0 <= x1 < x2 <= 1`, `0 <= y1 < y2 <= 1`) excluded from the local CV gatekeeper (e.g. a static privacy mosaic, #148). Verifiers and alert frames still receive the full frame. | `[]` |
+| `FIRE_DETECTION_IGNORE_REGIONS` | JSON list of normalized `[x1, y1, x2, y2]` rectangles (`0 <= x1 < x2 <= 1`, `0 <= y1 < y2 <= 1`, union `< 99%` of frame; `WARNING > 50%`) excluded from the local CV gatekeeper (e.g. a static privacy mosaic, #148). Verifiers and alert frames still receive the full frame; `MIN_WARM_FRACTION` / `MIN_MOVING_FRACTION` stay relative to the full frame area. | `[]` |
 | `LOGGING` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). | `"INFO"` |
 | `VIDEO_OUTPUT` | Display the video feed window (for local debugging only). | `false` |
 | `CHECKS_PER_SECOND` | How many times per second to analyze the video. | `1.0` |
@@ -205,6 +205,8 @@ the fire state. The verifier is a plausible filter but has not been evaluated on
 
 ```env
 FIRE_DETECTION_MODE=area_relative
+# Optional (#148): measured 2026 Gävle stream privacy mosaic (34.65% of 1920x1080, specific to the 2026 framing)
+# FIRE_DETECTION_IGNORE_REGIONS=[[0.0,0.9296,1.0,1.0],[0.0,0.6574,0.3656,0.9296],[0.0,0.5324,0.0458,0.6574],[0.6609,0.3917,0.75,0.438],[0.6609,0.438,1.0,0.9296]]
 # D + 1 consecutive alarmed checks; see the table above (1-2 is a compromise)
 FIRE_DETECTED_DEBOUNCE_SECONDS=2.0
 # Or hybrid_cloud; needs GEMINI__API_KEY
@@ -384,6 +386,8 @@ CHECKS_PER_SECOND=1.0
 # CV gatekeeper (mandatory, see the warning above)
 FIRE_DETECTION_MODE=area_relative
 AREA_RELATIVE_THRESHOLD=0.23
+# Optional (#148): measured 2026 Gävle stream privacy mosaic (34.65% of 1920x1080, specific to the 2026 framing)
+# FIRE_DETECTION_IGNORE_REGIONS=[[0.0,0.9296,1.0,1.0],[0.0,0.6574,0.3656,0.9296],[0.0,0.5324,0.0458,0.6574],[0.6609,0.3917,0.75,0.438],[0.6609,0.438,1.0,0.9296]]
 # 1 s chosen because the verifier filters false positives (see below)
 FIRE_DETECTED_DEBOUNCE_SECONDS=1.0
 FIRE_EXTINGUISHED_DEBOUNCE_SECONDS=10.0

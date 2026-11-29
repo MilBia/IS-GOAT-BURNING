@@ -24,7 +24,9 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from is_goat_burning.config import WARN_IGNORE_COVERAGE
 from is_goat_burning.config import IgnoreRegion
+from is_goat_burning.config import ignore_regions_coverage
 from is_goat_burning.config import settings
 from is_goat_burning.fire_detection.escalation_log import EscalationLog
 from is_goat_burning.fire_detection.escalation_log import get_escalation_log
@@ -96,7 +98,8 @@ def is_fire_by_pixels(
     * ``relative_threshold`` set: fire if the warm region is at least ``MIN_WARM_FRACTION`` of the frame,
       the moving part of it is at least ``MIN_MOVING_FRACTION`` of the frame, and the moving pixels exceed
       ``relative_threshold`` times the warm pixels. This scales with the size of the flame instead of
-      the frame, so small fires are not out of reach.
+      the frame, so small fires are not out of reach. Even when ``ignore_regions`` are configured, ``frame_area``
+      stays the full frame area so the absolute minimum flame size remains unchanged.
 
     Args:
         moving_warm: Pixels that are both fire-coloured and moving.
@@ -225,6 +228,23 @@ class CPUFireDetector:
             self._keep_mask_is_umat = is_umat
         return self._keep_mask
 
+    def _apply_ignore_regions(
+        self,
+        color_mask: np.ndarray | cv2.UMat,
+        current_gray: np.ndarray | cv2.UMat,
+        *,
+        is_umat: bool,
+    ) -> tuple[np.ndarray | cv2.UMat, tuple[int, ...] | None]:
+        """Applies the cached keep mask to ``color_mask`` without device-to-host copies on steady OpenCL frames."""
+        if is_umat and self._keep_mask is not None and self._keep_mask_is_umat:
+            try:
+                return cv2.bitwise_and(color_mask, self._keep_mask), self._keep_mask_shape
+            except cv2.error:
+                self._keep_mask = None
+        gray_shape = current_gray.get().shape if is_umat else current_gray.shape
+        keep_mask = self._get_keep_mask((gray_shape[0], gray_shape[1]), is_umat=is_umat)
+        return cv2.bitwise_and(color_mask, keep_mask), gray_shape
+
     def _compute_motion_mask(
         self,
         current_gray: np.ndarray | cv2.UMat,
@@ -303,9 +323,7 @@ class CPUFireDetector:
         is_umat = isinstance(frame, cv2.UMat)
         gray_shape: tuple[int, ...] | None = None
         if self.ignore_regions:
-            gray_shape = current_gray.get().shape if is_umat else current_gray.shape
-            keep_mask = self._get_keep_mask((gray_shape[0], gray_shape[1]), is_umat=is_umat)
-            color_mask = cv2.bitwise_and(color_mask, keep_mask)
+            color_mask, gray_shape = self._apply_ignore_regions(color_mask, current_gray, is_umat=is_umat)
 
         motion_mask = self._compute_motion_mask(current_gray, color_mask, is_umat=is_umat)
 
@@ -934,7 +952,21 @@ def _create_local_detector(
     should_use_open_cl = settings.open_cl if use_open_cl is None else use_open_cl
     should_use_cuda = settings.cuda if use_cuda is None else use_cuda
     threshold = settings.motion_detection_threshold if motion_threshold is None else motion_threshold
-    regions = settings.fire_detection_ignore_regions if ignore_regions is None else ignore_regions
+    regions = tuple(settings.fire_detection_ignore_regions if ignore_regions is None else ignore_regions)
+    if regions:
+        coverage = ignore_regions_coverage(regions)
+        _factory_logger.info(
+            "Local detector ignore regions active: %d region(s) covering %.1f%% of the frame.",
+            len(regions),
+            coverage * 100.0,
+        )
+        if coverage > WARN_IGNORE_COVERAGE:
+            _factory_logger.warning(
+                "FIRE_DETECTION_IGNORE_REGIONS covers %.1f%% of the frame (> %.0f%%); "
+                "verify that the target area is not hidden.",
+                coverage * 100.0,
+                WARN_IGNORE_COVERAGE * 100.0,
+            )
 
     relative_threshold: float | None = None
     if settings.fire_detection_mode == "area_relative":

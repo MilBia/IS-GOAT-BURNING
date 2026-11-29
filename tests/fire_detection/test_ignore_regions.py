@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 import pytest
 
 from is_goat_burning.config import Settings
+from is_goat_burning.config import ignore_regions_coverage
 from is_goat_burning.fire_detection.detectors import MAX_PIXEL_VALUE
 from is_goat_burning.fire_detection.detectors import CPUFireDetector
 from is_goat_burning.fire_detection.detectors import CUDAFireDetector
@@ -56,14 +58,38 @@ def test_settings_ignore_regions_defaults_and_env_parsing(monkeypatch: pytest.Mo
         "[[0.0, 0.5, 0.4, 0.5]]",
         "[[0.0, 0.7, 0.4, 0.3]]",
         "[[0.0, 0.0, 1.0, 1.0]]",
+        "[[0.0, 0.0, 1.0, 0.5], [0.0, 0.5, 1.0, 1.0]]",
+        "[[0.0, 0.0, 1.0, 0.999]]",
+        "[[0.0, 0.0, 0.6, 1.0], [0.4, 0.0, 1.0, 1.0]]",
         "[[0.0, 0.0, 0.5]]",
     ],
 )
 def test_settings_rejects_invalid_ignore_regions(monkeypatch: pytest.MonkeyPatch, raw_value: str) -> None:
-    """Verifies out-of-range, inverted, malformed, and full-frame regions fail validation."""
+    """Verifies out-of-range, inverted, malformed, and >=99%-covering region unions fail validation."""
     monkeypatch.setenv("FIRE_DETECTION_IGNORE_REGIONS", raw_value)
     with pytest.raises(ValidationError):
         Settings(SOURCE="mock://source", _env_file=None)
+
+
+def test_settings_accepts_sub_threshold_ignore_regions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verifies region unions below MAX_IGNORE_COVERAGE (e.g. 98%) are accepted."""
+    monkeypatch.setenv("FIRE_DETECTION_IGNORE_REGIONS", "[[0.0, 0.0, 1.0, 0.98]]")
+    parsed = Settings(SOURCE="mock://source", _env_file=None)
+    assert parsed.fire_detection_ignore_regions == [(0.0, 0.0, 1.0, 0.98)]
+
+
+def test_ignore_regions_coverage_handles_overlaps_and_2026_mosaic() -> None:
+    """Verifies exact union area calculation for empty, overlapping, and 2026 mosaic regions."""
+    assert ignore_regions_coverage([]) == 0.0
+    assert ignore_regions_coverage([(0.0, 0.0, 0.5, 1.0), (0.25, 0.0, 0.75, 1.0)]) == pytest.approx(0.75)
+    mosaic_2026 = [
+        (0.0, 0.9296, 1.0, 1.0),
+        (0.0, 0.6574, 0.3656, 0.9296),
+        (0.0, 0.5324, 0.0458, 0.6574),
+        (0.6609, 0.3917, 0.75, 0.438),
+        (0.6609, 0.438, 1.0, 0.9296),
+    ]
+    assert ignore_regions_coverage(mosaic_2026) == pytest.approx(0.3465, abs=0.001)
 
 
 def test_settings_rejects_non_finite_ignore_regions() -> None:
@@ -229,10 +255,13 @@ def test_cuda_detector_uploads_and_applies_keep_mask_mocked() -> None:
     assert any(detector._keep_mask_gpu in call.args for call in fake_cuda.bitwise_and.call_args_list)
 
 
-def test_factory_forwards_ignore_regions() -> None:
-    """Verifies _create_local_detector and create_fire_detector forward settings.fire_detection_ignore_regions."""
+def test_factory_forwards_ignore_regions_and_logs_coverage(caplog: pytest.LogCaptureFixture) -> None:
+    """Verifies factory forwards regions, logs INFO when active, and logs WARNING above 50% coverage."""
     regions = [(0.0, 0.7, 0.3, 1.0)]
-    with patch("is_goat_burning.fire_detection.detectors.settings") as mock_settings:
+    with (
+        caplog.at_level(logging.INFO, logger="create_fire_detector"),
+        patch("is_goat_burning.fire_detection.detectors.settings") as mock_settings,
+    ):
         mock_settings.fire_detection_mode = "area_relative"
         mock_settings.area_relative_threshold = 0.23
         mock_settings.motion_detection_threshold = 25
@@ -243,3 +272,56 @@ def test_factory_forwards_ignore_regions() -> None:
 
         assert _create_local_detector(10, LOWER, UPPER).ignore_regions == tuple(regions)
         assert create_fire_detector(10, LOWER, UPPER).ignore_regions == tuple(regions)
+
+    assert "1 region(s) covering 9.0% of the frame" in caplog.text
+    assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO, logger="create_fire_detector"),
+        patch("is_goat_burning.fire_detection.detectors.settings") as mock_settings,
+    ):
+        mock_settings.fire_detection_mode = "area_relative"
+        mock_settings.area_relative_threshold = 0.23
+        mock_settings.motion_detection_threshold = 25
+        mock_settings.fire_detection_ignore_regions = [(0.0, 0.0, 1.0, 0.6)]
+        mock_settings.open_cl = False
+        mock_settings.cuda = False
+
+        _create_local_detector(10, LOWER, UPPER)
+
+    assert "covering 60.0% of the frame" in caplog.text
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_opencl_apply_ignore_regions_skips_host_copy_on_steady_frames() -> None:
+    """Verifies UMat path only calls .get() on frame 1 or after resolution change."""
+    detector = CPUFireDetector(margin=100, lower=LOWER, upper=UPPER, ignore_regions=[(0.5, 0.0, 1.0, 1.0)])
+    gray1 = MagicMock()
+    gray1.get.return_value.shape = (240, 320)
+    gray2 = MagicMock()
+    gray2.get.return_value.shape = (480, 640)
+    color_mask = MagicMock()
+
+    with (
+        patch("is_goat_burning.fire_detection.detectors.cv2.UMat", side_effect=lambda arr: ("umat", arr.shape)),
+        patch("is_goat_burning.fire_detection.detectors.cv2.bitwise_and", return_value="masked") as mock_and,
+    ):
+        # Frame 1: cache miss -> reads shape via .get() once
+        out1, shape1 = detector._apply_ignore_regions(color_mask, gray1, is_umat=True)
+        assert out1 == "masked"
+        assert shape1 == (240, 320)
+        assert gray1.get.call_count == 1
+
+        # Frame 2 (steady): uses cached UMat mask directly, no .get()
+        out2, shape2 = detector._apply_ignore_regions(color_mask, gray1, is_umat=True)
+        assert out2 == "masked"
+        assert shape2 == (240, 320)
+        assert gray1.get.call_count == 1
+
+        # Frame 3 (resolution change): bitwise_and raises cv2.error once, then rebuilds
+        mock_and.side_effect = [cv2.error("size mismatch"), "masked_480"]
+        out3, shape3 = detector._apply_ignore_regions(color_mask, gray2, is_umat=True)
+        assert out3 == "masked_480"
+        assert shape3 == (480, 640)
+        assert gray2.get.call_count == 1
