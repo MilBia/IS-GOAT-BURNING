@@ -58,7 +58,7 @@ sensitive zero-alarm parameter.
 Videos, manifests and features stay local (not in git); URLs are never logged, but the resolved (token-bearing) URL is
 visible in the process list while ffmpeg runs, so record on a single-user host.
 
-`extract` runs at native resolution (`--scale 1.0`) for parity with production; use `--scale` only for quick looks.
+`extract` runs at native resolution (`--scale 1.0`) for parity with production; use `--scale` only for quick looks. Pass `--ignore-regions '[[x1,y1,x2,y2],...]'` to exclude normalized rectangles matching `FIRE_DETECTION_IGNORE_REGIONS` (#148).
 Edit the manifest by hand to add `fire_from_s` / `fire_to_s` for positives where the fire is not visible for the whole clip.
 
 ## Rules
