@@ -13,8 +13,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+from pathlib import Path
+import shutil
+import subprocess
 import threading
 import time
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
 
@@ -26,6 +31,8 @@ from yt_dlp.utils import DownloadError
 
 from is_goat_burning.stream import VideoStreamer
 from is_goat_burning.stream import YouTubeStream
+from is_goat_burning.stream import _decode_segment_frame0
+from is_goat_burning.stream_recording.strategies import SegmentsBufferStrategy
 
 # --- Test Constants ---
 TEST_URL = "https://youtube.com/watch?v=test"
@@ -545,3 +552,231 @@ async def test_stop_in_finally_of_cancelled_consumer(
     assert await asyncio.to_thread(cap.released.wait, WAIT_SECONDS)
     assert cap.release_calls == 1
     assert not cap.overlap
+
+
+# --- Segment-keyframe decode mode (#157) ---
+
+
+def _configure_keyframes_settings(mock_settings: MagicMock, timeout: float = 5.0) -> None:
+    """Configures mocked stream settings for ``VIDEO__SEGMENTS_DECODE_MODE=keyframes``."""
+    mock_settings.cuda = False
+    mock_settings.open_cl = False
+    mock_settings.default_framerate = TEST_FPS
+    mock_settings.stream_inactivity_timeout = timeout
+    mock_settings.video.save_video_chunks = True
+    mock_settings.video.buffer_mode = "segments"
+    mock_settings.video.segments_decode_mode = "keyframes"
+    mock_settings.video.video_output_directory = "/tmp/out"
+    mock_settings.video.video_chunk_length_seconds = 10
+    mock_settings.video.max_video_chunks = 2
+    mock_settings.video.chunks_to_keep_after_fire = 1
+
+
+def _write_seg(ring_dir: Path, name: str, stamp_ns: int) -> Path:
+    """Creates a dummy segment file with an explicit nanosecond mtime."""
+    path = ring_dir / name
+    path.write_bytes(b"ts")
+    os.utime(path, ns=(stamp_ns, stamp_ns))
+    return path
+
+
+@pytest.mark.asyncio
+async def test_keyframes_create_requires_ffmpeg(
+    mock_cv2_video_capture: MagicMock,
+    mock_settings: MagicMock,
+    mock_video_saver: MagicMock,  # noqa: ARG001
+    mocker: MockerFixture,
+) -> None:
+    """Fail fast without opening the live stream capture when ffmpeg is missing."""
+    _configure_keyframes_settings(mock_settings)
+    mocker.patch("is_goat_burning.stream.shutil.which", return_value=None)
+
+    with pytest.raises(RuntimeError, match="ffmpeg is required"):
+        await VideoStreamer.create(url=TEST_STREAM_URL)
+
+    mock_cv2_video_capture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_keyframes_create_skips_stale_segments_and_stream_capture(
+    tmp_path: Path,
+    mock_cv2_video_capture: MagicMock,
+    mock_settings: MagicMock,
+    mock_video_saver: MagicMock,
+    mocker: MockerFixture,
+) -> None:
+    """Keyframes mode skips pre-existing ring segments (#160), decodes frame 0 of new ones, and never opens url."""
+    _configure_keyframes_settings(mock_settings)
+    ring_dir = tmp_path / "ring"
+    ring_dir.mkdir()
+    stale = _write_seg(ring_dir, "seg000.ts", 1_000_000_000)
+    fresh_path = ring_dir / "seg001.ts"
+
+    strategy = MagicMock(spec=SegmentsBufferStrategy)
+    strategy.ring_dir = ring_dir
+    polls = {"n": 0}
+
+    def completed() -> list[tuple[float, Path]]:
+        polls["n"] += 1
+        if polls["n"] == 1:
+            return [(1.0, stale)]
+        if not fresh_path.exists():
+            _write_seg(ring_dir, "seg001.ts", 2_000_000_000)
+        return [(1.0, stale), (2.0, fresh_path)]
+
+    strategy.completed_segments.side_effect = completed
+    mock_video_saver.strategy = strategy
+    mock_video_saver.stop = AsyncMock()
+    mocker.patch("is_goat_burning.stream.shutil.which", return_value="/usr/bin/ffmpeg")
+    mocker.patch("is_goat_burning.stream._SEGMENT_POLL_INTERVAL_SECONDS", 0.01)
+
+    expected_frame = np.full((12, 16, 3), 7, dtype=np.uint8)
+    decode = mocker.patch("is_goat_burning.stream._decode_segment_frame0", return_value=(expected_frame, 25.0))
+
+    streamer = await VideoStreamer.create(url=TEST_STREAM_URL)
+    try:
+        assert streamer.cap is None
+        assert streamer.uses_segment_keyframes is True
+        assert streamer.skips_decode is True
+        assert streamer.frame_shape == (16, 12)
+        assert streamer.framerate == 25.0
+        mock_cv2_video_capture.assert_not_called()
+        mock_video_saver.start.assert_called_once()
+        decode.assert_called_once_with(fresh_path)
+
+        # Yield the initial frame, then stop immediately.
+        got: list[np.ndarray] = []
+        async for frame in streamer.frames():
+            got.append(frame)
+            streamer._running = False
+        assert len(got) == 1
+        np.testing.assert_array_equal(got[0], expected_frame)
+    finally:
+        await streamer.stop()
+        await streamer.stop()  # idempotent with cap is None
+
+    mock_video_saver.stop.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keyframes_create_timeout_stops_saver(
+    tmp_path: Path,
+    mock_cv2_video_capture: MagicMock,
+    mock_settings: MagicMock,
+    mock_video_saver: MagicMock,
+    mocker: MockerFixture,
+) -> None:
+    """If no segment completes before `stream_inactivity_timeout`, create() cleans up the saver and raises."""
+    _configure_keyframes_settings(mock_settings, timeout=0.05)
+    ring_dir = tmp_path / "ring"
+    ring_dir.mkdir()
+    strategy = MagicMock(spec=SegmentsBufferStrategy)
+    strategy.ring_dir = ring_dir
+    strategy.completed_segments.return_value = []
+    mock_video_saver.strategy = strategy
+    mock_video_saver.stop = AsyncMock()
+    mocker.patch("is_goat_burning.stream.shutil.which", return_value="/usr/bin/ffmpeg")
+    mocker.patch("is_goat_burning.stream._SEGMENT_POLL_INTERVAL_SECONDS", 0.01)
+
+    with pytest.raises(RuntimeError, match="no completed segment"):
+        await VideoStreamer.create(url=TEST_STREAM_URL)
+
+    mock_cv2_video_capture.assert_not_called()
+    mock_video_saver.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_keyframes_frames_handles_backlog_wraparound_corrupt_and_timeout(
+    tmp_path: Path,
+    mock_cv2_video_capture: MagicMock,  # noqa: ARG001
+    mock_settings: MagicMock,
+    mock_video_saver: MagicMock,
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Keyframes generator skips backlog, tolerates corrupt segments, detects ring wrap-around, and times out cleanly."""
+    import is_goat_burning.stream as stream_module
+
+    _configure_keyframes_settings(mock_settings, timeout=0.06)
+    ring_dir = tmp_path / "ring"
+    ring_dir.mkdir()
+
+    frame0 = np.full((8, 10, 3), 1, dtype=np.uint8)
+    frame3 = np.full((8, 10, 3), 3, dtype=np.uint8)
+    frame_wrap = np.full((8, 10, 3), 9, dtype=np.uint8)
+
+    strategy = MagicMock(spec=SegmentsBufferStrategy)
+    strategy.ring_dir = ring_dir
+    mock_video_saver.strategy = strategy
+    mock_video_saver.stop = AsyncMock()
+    step = {"i": 0}
+
+    def completed() -> list[tuple[float, Path]]:
+        step["i"] += 1
+        i = step["i"]
+        if i == 1:  # create(): seg000 completes
+            return [(1.0, _write_seg(ring_dir, "seg000.ts", 1_000_000_000))]
+        if i == 2:  # frames(): seg001 and seg002 complete together -> skips seg001, yields seg002
+            s1 = _write_seg(ring_dir, "seg001.ts", 2_000_000_000)
+            s2 = _write_seg(ring_dir, "seg002.ts", 3_000_000_000)
+            return [(2.0, s1), (3.0, s2)]
+        if i == 3:  # corrupt segment seg003 -> skipped with warning
+            s3 = _write_seg(ring_dir, "seg003.ts", 4_000_000_000)
+            return [(4.0, s3)]
+        if i == 4:  # ring wraps back onto seg000.ts with a newer mtime_ns
+            s0_new = _write_seg(ring_dir, "seg000.ts", 5_000_000_000)
+            return [(5.0, s0_new)]
+        return []  # triggers inactivity timeout
+
+    strategy.completed_segments.side_effect = completed
+    mocker.patch("is_goat_burning.stream.shutil.which", return_value="/usr/bin/ffmpeg")
+    mocker.patch("is_goat_burning.stream._SEGMENT_POLL_INTERVAL_SECONDS", 0.01)
+
+    def fake_decode(path: Path) -> tuple[np.ndarray | None, float]:
+        if path.name == "seg000.ts":
+            mtime_ns = path.stat().st_mtime_ns
+            return (frame0, 30.0) if mtime_ns == 1_000_000_000 else (frame_wrap, 30.0)
+        if path.name == "seg002.ts":
+            return frame3, 30.0
+        return None, 0.0  # seg003 corrupt
+
+    mocker.patch("is_goat_burning.stream._decode_segment_frame0", side_effect=fake_decode)
+    caplog.set_level(logging.WARNING, logger=stream_module.logger.name)
+    stream_module.logger.addHandler(caplog.handler)
+    try:
+        streamer = await VideoStreamer.create(url=TEST_STREAM_URL)
+        frames = [f async for f in streamer.frames()]
+        await streamer.stop()
+    finally:
+        stream_module.logger.removeHandler(caplog.handler)
+
+    assert len(frames) == 3
+    np.testing.assert_array_equal(frames[0], frame0)
+    np.testing.assert_array_equal(frames[1], frame3)
+    np.testing.assert_array_equal(frames[2], frame_wrap)
+    assert any("seg003.ts" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    assert any("No new completed segment" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+
+def _has_mpeg4_encoder() -> bool:
+    if shutil.which("ffmpeg") is None:
+        return False
+    encoders = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=False).stdout
+    return " mpeg4 " in encoders
+
+
+@pytest.mark.skipif(not _has_mpeg4_encoder(), reason="ffmpeg with mpeg4 encoder not installed")
+def test_decode_segment_frame0_reads_real_ts_segment(tmp_path: Path) -> None:
+    """Real .ts integration check: _decode_segment_frame0 decodes frame 0 cleanly."""
+    seg = tmp_path / "seg000.ts"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10", "-t", "0.5"]
+        + ["-c:v", "mpeg4", "-f", "mpegts", str(seg)],
+        check=True,
+    )
+
+    frame, fps = _decode_segment_frame0(seg)
+
+    assert frame is not None
+    assert frame.shape == (48, 64, 3)
+    assert fps > 0

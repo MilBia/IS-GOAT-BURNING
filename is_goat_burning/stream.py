@@ -9,7 +9,10 @@ import asyncio
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import Path
 import re
+import shutil
+import time
 from typing import Literal
 
 import cv2
@@ -20,6 +23,7 @@ from yt_dlp.utils import DownloadError
 from is_goat_burning.config import settings
 from is_goat_burning.logger import get_logger
 from is_goat_burning.stream_recording.save_stream_to_file import AsyncVideoChunkSaver
+from is_goat_burning.stream_recording.strategies import SegmentsBufferStrategy
 
 logger = get_logger("Stream")
 
@@ -44,6 +48,45 @@ class _YtDlpLogger:
 Backend = Literal["cpu", "cuda", "opencl"]
 #: How long `VideoStreamer.stop()` waits for the capture release queued behind an in-flight read (#201).
 _RELEASE_TIMEOUT_SECONDS = 5.0
+#: Interval between polling the segment ring for newly finished `.ts` segments in `keyframes` mode (#157).
+_SEGMENT_POLL_INTERVAL_SECONDS = 0.25
+
+
+def _is_segments_keyframes_enabled() -> bool:
+    """Returns True when detection should decode frame 0 of completed segments instead of opening the stream."""
+    return (
+        bool(settings.video.save_video_chunks)
+        and settings.video.buffer_mode == "segments"
+        and settings.video.segments_decode_mode == "keyframes"
+    )
+
+
+def _decode_segment_frame0(path: Path) -> tuple[np.ndarray | None, float]:
+    """Decodes frame 0 and reads the FPS of a completed ``.ts`` ring segment (#157)."""
+    cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
+    try:
+        if not cap.isOpened():
+            return None, 0.0
+        grabbed, frame = cap.read()
+        if not grabbed or frame is None:
+            return None, 0.0
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        return frame, fps
+    finally:
+        cap.release()
+
+
+def _snapshot_ring_mtimes(ring_dir: Path) -> dict[str, int]:
+    """Records ``{filename: st_mtime_ns}`` for segments already in ``ring_dir`` before this session starts."""
+    if not ring_dir.is_dir():
+        return {}
+    snapshot: dict[str, int] = {}
+    for path in ring_dir.glob(SegmentsBufferStrategy.SEGMENT_GLOB):
+        try:
+            snapshot[path.name] = path.stat().st_mtime_ns
+        except OSError:
+            continue
+    return snapshot
 
 
 class YouTubeStream:
@@ -119,34 +162,53 @@ class VideoStreamer:
 
     Attributes:
         url (str): The direct video stream URL.
-        cap (cv2.VideoCapture): The underlying OpenCV VideoCapture object.
+        cap (cv2.VideoCapture | None): The underlying OpenCV VideoCapture object, or None in segment-keyframes mode.
         video_saver (AsyncVideoChunkSaver): The instance for saving video chunks.
         backend (Backend): The determined processing backend ("cpu", "cuda", "opencl").
         framerate (float): The framerate of the stream.
         frame_shape (tuple[int, int]): The (width, height) of the video frames.
     """
 
-    def __init__(self, url: str, cap: cv2.VideoCapture, event_queue: asyncio.Queue[str] | None = None) -> None:
+    uses_segment_keyframes: bool = False
+
+    def __init__(
+        self,
+        url: str,
+        cap: cv2.VideoCapture | None,
+        event_queue: asyncio.Queue[str] | None = None,
+        *,
+        start_saver: bool = True,
+    ) -> None:
         """Initializes the VideoStreamer. Private, use `create`.
 
         Args:
             url: The direct, playable video stream URL.
-            cap: An opened `cv2.VideoCapture` instance.
+            cap: An opened `cv2.VideoCapture` instance, or None in segment-keyframes mode.
             event_queue: An optional shared queue onto which the video saver
                 publishes the paths of saved chunks for event-driven actions.
+            start_saver: Whether to start `video_saver` immediately. `create()` delays this
+                in `keyframes` mode so the ring directory is snapshotted first.
         """
         self.url = url
         self.cap = cap
-        self.framerate = self.cap.get(cv2.CAP_PROP_FPS) or settings.default_framerate
-        width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.frame_shape = (width, height)
+        if cap is not None:
+            self.framerate = self.cap.get(cv2.CAP_PROP_FPS) or settings.default_framerate
+            width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            self.frame_shape = (width, height)
+        else:
+            self.framerate = settings.default_framerate
+            self.frame_shape = (0, 0)
         self._running = False
         self._stopped = False
-        #: Single worker running every blocking call on `cap`, so `release()` never overlaps a read (#201).
+        self._initial_frame: np.ndarray | None = None
+        self._seen_segment_mtimes: dict[str, int] = {}
+        #: Single worker running every blocking call on `cap` or segment captures, so `release()` never overlaps (#201).
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-capture")
         #: True when frames need not be archived from decoded video, so only analysed frames are decoded (`grab()`).
-        self.skips_decode: bool = settings.video.save_video_chunks and settings.video.buffer_mode == "segments"
+        self.skips_decode: bool = bool(settings.video.save_video_chunks) and settings.video.buffer_mode == "segments"
+        #: True when `keyframes` mode decodes frame 0 of each newly completed `.ts` segment from the archiver ring (#157).
+        self.uses_segment_keyframes: bool = _is_segments_keyframes_enabled()
 
         # Determine backend
         self.backend: Backend = "cpu"
@@ -166,7 +228,8 @@ class VideoStreamer:
             event_queue=event_queue,
             source_url=url,
         )
-        self.video_saver.start()
+        if start_saver:
+            self.video_saver.start()
         logger.info(f"VideoStreamer initialized for backend '{self.backend}' at {self.framerate} FPS.")
 
     @classmethod
@@ -188,6 +251,29 @@ class VideoStreamer:
             RuntimeError: If the video stream cannot be opened.
         """
         loop = asyncio.get_running_loop()
+        if _is_segments_keyframes_enabled():
+            if shutil.which("ffmpeg") is None:
+                raise RuntimeError("Could not open video stream: ffmpeg is required for segments keyframes mode.")
+            streamer = cls(url=url, cap=None, event_queue=event_queue, start_saver=False)
+            strategy = getattr(streamer.video_saver, "strategy", None)
+            if not isinstance(strategy, SegmentsBufferStrategy):
+                await streamer.stop()
+                raise RuntimeError("Could not open video stream: segments strategy is not active.")
+            try:
+                streamer._seen_segment_mtimes = await loop.run_in_executor(
+                    streamer._executor, _snapshot_ring_mtimes, strategy.ring_dir
+                )
+                streamer.video_saver.start()
+                await streamer._wait_for_first_segment_frame(loop, strategy)
+            except BaseException:
+                await asyncio.shield(streamer.stop())
+                raise
+            logger.info(
+                "Segments keyframes decode mode active: analysing frame 0 of each completed segment "
+                "(CHECKS_PER_SECOND is ignored)."
+            )
+            return streamer
+
         # Run the blocking VideoCapture call in an executor
         cap = await loop.run_in_executor(None, cv2.VideoCapture, url, cv2.CAP_FFMPEG)
 
@@ -229,10 +315,15 @@ class VideoStreamer:
         """
         loop = asyncio.get_running_loop()
         self._running = True
+        if self.uses_segment_keyframes:
+            async for frame in self._segment_keyframe_frames(loop):
+                yield frame
+            return
         if self.skips_decode and every > 1:
             async for frame in self._sampled_frames(loop, every):
                 yield frame
             return
+        assert self.cap is not None
         while self._running:
             # Run the blocking cap.read() in an executor
             grabbed, frame = await loop.run_in_executor(self._executor, self.cap.read)
@@ -248,8 +339,84 @@ class VideoStreamer:
             processed_frame = self._process_frame(frame)
             yield processed_frame
 
+    def _poll_new_completed_segments(self, strategy: SegmentsBufferStrategy) -> list[tuple[int, Path]]:
+        """Returns newly completed ring segments sorted oldest-first by nanosecond mtime."""
+        fresh: list[tuple[int, Path]] = []
+        for _, path in strategy.completed_segments():
+            try:
+                mtime_ns = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            if mtime_ns > self._seen_segment_mtimes.get(path.name, -1):
+                fresh.append((mtime_ns, path))
+        fresh.sort()
+        return fresh
+
+    def _record_seen_segments(self, new_segments: list[tuple[int, Path]]) -> None:
+        """Marks completed segments as processed by ``(filename, mtime_ns)``."""
+        for mtime_ns, path in new_segments:
+            self._seen_segment_mtimes[path.name] = mtime_ns
+
+    async def _wait_for_first_segment_frame(self, loop: asyncio.AbstractEventLoop, strategy: SegmentsBufferStrategy) -> None:
+        """Waits up to ``stream_inactivity_timeout`` for the first completed segment and decodes frame 0."""
+        deadline = time.monotonic() + settings.stream_inactivity_timeout
+        while True:
+            new_segments = await loop.run_in_executor(self._executor, self._poll_new_completed_segments, strategy)
+            if new_segments:
+                self._record_seen_segments(new_segments)
+                latest_path = new_segments[-1][1]
+                frame, fps = await loop.run_in_executor(self._executor, _decode_segment_frame0, latest_path)
+                if frame is not None:
+                    self.frame_shape = (frame.shape[1], frame.shape[0])
+                    self.framerate = fps or settings.default_framerate
+                    self._initial_frame = frame
+                    return
+                logger.warning(f"Failed to decode frame 0 from initial segment {latest_path.name}.")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Could not open video stream: no completed segment within {settings.stream_inactivity_timeout}s."
+                )
+            remaining = deadline - time.monotonic()
+            await asyncio.sleep(min(_SEGMENT_POLL_INTERVAL_SECONDS, max(0.0, remaining)))
+
+    async def _segment_keyframe_frames(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> AsyncGenerator[np.ndarray | cv2.UMat | cv2.cuda.GpuMat]:
+        """Yields frame 0 of each newly completed ring segment (archiving is done by ffmpeg)."""
+        if self._initial_frame is not None:
+            initial_frame, self._initial_frame = self._initial_frame, None
+            yield self._process_frame(initial_frame)
+
+        strategy = getattr(self.video_saver, "strategy", None)
+        if not isinstance(strategy, SegmentsBufferStrategy):
+            return
+
+        last_activity = time.monotonic()
+        timeout = settings.stream_inactivity_timeout
+        while self._running:
+            new_segments = await loop.run_in_executor(self._executor, self._poll_new_completed_segments, strategy)
+            if new_segments:
+                self._record_seen_segments(new_segments)
+                if len(new_segments) > 1:
+                    logger.debug(
+                        f"Skipped {len(new_segments) - 1} older completed segment(s); decoding newest segment "
+                        f"{new_segments[-1][1].name}."
+                    )
+                latest_path = new_segments[-1][1]
+                frame, _ = await loop.run_in_executor(self._executor, _decode_segment_frame0, latest_path)
+                if frame is not None:
+                    last_activity = time.monotonic()
+                    yield self._process_frame(frame)
+                    continue
+                logger.warning(f"Failed to decode frame 0 from segment {latest_path.name}; skipping.")
+            if time.monotonic() - last_activity >= timeout:
+                logger.warning(f"No new completed segment within {timeout}s; stopping stream for reconnect.")
+                break
+            await asyncio.sleep(_SEGMENT_POLL_INTERVAL_SECONDS)
+
     def _grab_and_maybe_retrieve(self, decode: bool) -> tuple[bool, np.ndarray | None]:
         """Grabs the next frame and decodes it only when `decode` is set (runs in a worker thread)."""
+        assert self.cap is not None
         if not self.cap.grab():
             return False, None
         if not decode:
@@ -283,16 +450,19 @@ class VideoStreamer:
         self._running = False
         if not self._stopped:
             self._stopped = True
-            release = asyncio.wrap_future(self._executor.submit(self.cap.release))
-            try:
-                # shield: neither the timeout nor a cancellation may drop the queued release.
-                await asyncio.wait_for(asyncio.shield(release), _RELEASE_TIMEOUT_SECONDS)
-            except TimeoutError:
-                logger.warning(
-                    f"Video capture read still blocked after {_RELEASE_TIMEOUT_SECONDS:g} s; "
-                    "capture release deferred to its worker thread."
-                )
-            finally:
+            if self.cap is not None:
+                release = asyncio.wrap_future(self._executor.submit(self.cap.release))
+                try:
+                    # shield: neither the timeout nor a cancellation may drop the queued release.
+                    await asyncio.wait_for(asyncio.shield(release), _RELEASE_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    logger.warning(
+                        f"Video capture read still blocked after {_RELEASE_TIMEOUT_SECONDS:g} s; "
+                        "capture release deferred to its worker thread."
+                    )
+                finally:
+                    self._executor.shutdown(wait=False)
+            else:
                 self._executor.shutdown(wait=False)
         await self.video_saver.stop()
         logger.info("Video stream stopped.")

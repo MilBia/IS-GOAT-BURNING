@@ -135,9 +135,11 @@ def test_complete_segments_skip_the_one_being_written_and_are_ordered(ring: Path
     _segment(ring, "seg000.ts", 5)
     _segment(ring, "seg002.ts", 0.1)  # newest = still being written
 
-    names = [p.name for _, p in SegmentsBufferStrategy(context)._complete_segments()]
+    strategy = SegmentsBufferStrategy(context)
+    names = [p.name for _, p in strategy._complete_segments()]
 
     assert names == ["seg000.ts", "seg001.ts"]
+    assert strategy.completed_segments() == strategy._complete_segments()
 
 
 def test_select_since_limits_pre_fire_window_and_resumes_after_mtime(ring: Path, context: MagicMock) -> None:

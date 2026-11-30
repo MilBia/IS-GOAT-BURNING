@@ -203,6 +203,11 @@ class VideoSettings(BaseModel):
             Should be a tmpfs (RAM) path; in Docker raise `--shm-size` for it.
         segment_seconds: Minimum duration of one ring segment (segments are cut
             on keyframes, so real segments can be longer).
+        segments_decode_mode: Frame decoding strategy when ``buffer_mode="segments"``:
+            ``"sampled"`` decodes at ``CHECKS_PER_SECOND`` via ``cv2.VideoCapture.grab()``;
+            ``"keyframes"`` decodes only frame 0 of each newly completed ring segment (~5 s GOP
+            cadence / ~0.2 Hz, ~5-10 s frame age, up to ~10 s onset delay, ~5x slower
+            ``VERIFIER_ERRORS_BEFORE_POLICY`` wall-clock escalation, and ~2-check extinguish at 5 s).
         record_during_fire: If True, recording will continue for the entire
             duration of the fire event.
         flush_num_threads: The number of threads to use when flushing the
@@ -226,6 +231,7 @@ class VideoSettings(BaseModel):
     memory_buffer_seconds: int = Field(default=60)
     segments_directory: str = Field(default="/dev/shm/goat-ring")  # noqa: S108 - tmpfs by design, keeps the ring in RAM
     segment_seconds: int = Field(default=2, ge=1)
+    segments_decode_mode: Literal["sampled", "keyframes"] = Field(default="sampled")
     record_during_fire: bool = Field(default=False)
     flush_num_threads: int = Field(default=1)
     flush_throttle_frame_interval: int = Field(default=10)
@@ -288,9 +294,14 @@ class VideoSettings(BaseModel):
 
     @model_validator(mode="after")
     def check_required_fields(self) -> VideoSettings:
-        """Validates that an output directory is set if saving is enabled."""
+        """Validates that video archiving and segments decode settings are consistent."""
         if self.save_video_chunks and not self.video_output_directory:
             raise ValueError("VIDEO__VIDEO_OUTPUT_DIRECTORY must be set when VIDEO__SAVE_VIDEO_CHUNKS is true")
+        if self.segments_decode_mode == "keyframes" and (not self.save_video_chunks or self.buffer_mode != "segments"):
+            raise ValueError(
+                "VIDEO__SEGMENTS_DECODE_MODE='keyframes' requires VIDEO__SAVE_VIDEO_CHUNKS=true "
+                "and VIDEO__BUFFER_MODE='segments'"
+            )
         return self
 
 

@@ -394,3 +394,47 @@ def test_discord_file_limit_defaults_and_validation(monkeypatch: MonkeyPatch) ->
     assert Settings().discord.file_limit_mb == 9.5
     with pytest.raises(ValidationError):
         DiscordSettings(file_limit_mb=0)
+
+
+def test_video_segments_decode_mode_defaults_to_sampled(monkeypatch: MonkeyPatch) -> None:
+    """``VIDEO__SEGMENTS_DECODE_MODE`` defaults to ``sampled`` (#157)."""
+    monkeypatch.delenv("VIDEO__SEGMENTS_DECODE_MODE", raising=False)
+    assert VideoSettings().segments_decode_mode == "sampled"
+    assert Settings(_env_file=None, source="mock://source").video.segments_decode_mode == "sampled"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"save_video_chunks": False, "buffer_mode": "segments", "segments_decode_mode": "keyframes"},
+        {
+            "save_video_chunks": True,
+            "video_output_directory": "/tmp/out",
+            "buffer_mode": "memory",
+            "segments_decode_mode": "keyframes",
+        },
+        {
+            "save_video_chunks": True,
+            "video_output_directory": "/tmp/out",
+            "buffer_mode": "segments",
+            "segments_decode_mode": "invalid",
+        },
+    ],
+)
+def test_video_segments_decode_mode_rejects_invalid_combinations(overrides: dict) -> None:
+    """``keyframes`` decode requires both saving enabled and ``segments`` buffer mode (#157)."""
+    with pytest.raises(ValidationError):
+        VideoSettings(**overrides)
+
+
+def test_video_segments_decode_mode_keyframes_from_env(monkeypatch: MonkeyPatch) -> None:
+    """Valid ``keyframes`` configuration loads cleanly via env vars."""
+    monkeypatch.setenv("VIDEO__SAVE_VIDEO_CHUNKS", "true")
+    monkeypatch.setenv("VIDEO__VIDEO_OUTPUT_DIRECTORY", "/tmp/out")
+    monkeypatch.setenv("VIDEO__BUFFER_MODE", "segments")
+    monkeypatch.setenv("VIDEO__SEGMENTS_DECODE_MODE", "keyframes")
+
+    video = Settings(_env_file=None, source="mock://source").video
+
+    assert video.buffer_mode == "segments"
+    assert video.segments_decode_mode == "keyframes"
