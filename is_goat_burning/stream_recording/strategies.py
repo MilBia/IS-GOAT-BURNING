@@ -586,6 +586,10 @@ class SegmentsBufferStrategy(BufferStrategy):
             return found[:-1]
         return found
 
+    def completed_segments(self) -> list[tuple[float, Path]]:
+        """Returns ``(mtime, path)`` of finished segments in the ring, oldest first (read-only view)."""
+        return self._complete_segments()
+
     def _open_segment_exists(self, after_mtime: float) -> bool:
         """Returns True while ffmpeg runs and its newest segment is still being written (and not yet collected)."""
         proc = self._ffmpeg
