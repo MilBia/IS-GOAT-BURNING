@@ -169,6 +169,8 @@ class VideoStreamer:
         frame_shape (tuple[int, int]): The (width, height) of the video frames.
     """
 
+    uses_segment_keyframes: bool = False
+
     def __init__(
         self,
         url: str,
@@ -313,7 +315,7 @@ class VideoStreamer:
         """
         loop = asyncio.get_running_loop()
         self._running = True
-        if getattr(self, "uses_segment_keyframes", False):
+        if self.uses_segment_keyframes:
             async for frame in self._segment_keyframe_frames(loop):
                 yield frame
             return

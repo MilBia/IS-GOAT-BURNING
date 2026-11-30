@@ -205,7 +205,9 @@ class VideoSettings(BaseModel):
             on keyframes, so real segments can be longer).
         segments_decode_mode: Frame decoding strategy when ``buffer_mode="segments"``:
             ``"sampled"`` decodes at ``CHECKS_PER_SECOND`` via ``cv2.VideoCapture.grab()``;
-            ``"keyframes"`` decodes only frame 0 of each newly completed ring segment.
+            ``"keyframes"`` decodes only frame 0 of each newly completed ring segment (~5 s GOP
+            cadence / ~0.2 Hz, ~5-10 s frame age, up to ~10 s onset delay, ~5x slower
+            ``VERIFIER_ERRORS_BEFORE_POLICY`` wall-clock escalation, and ~2-check extinguish at 5 s).
         record_during_fire: If True, recording will continue for the entire
             duration of the fire event.
         flush_num_threads: The number of threads to use when flushing the
