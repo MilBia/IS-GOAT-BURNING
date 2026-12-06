@@ -32,15 +32,15 @@ frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
-google-auth[requests]==2.63.1
+google-auth[requests]==2.63.2
     # via google-genai
-google-genai==3.6.1
+google-genai==3.7.0
     # via IS-GOAT-BURNING (pyproject.toml)
 h11==0.16.0
     # via httpcore2
-httpcore2==2.16.2
+httpcore2==2.17.1
     # via httpx2
-httpx2==2.16.2
+httpx2==2.17.1
     # via google-genai
 idna==3.20
     # via
@@ -56,7 +56,7 @@ numpy==2.5.5
     # via
     #   IS-GOAT-BURNING (pyproject.toml)
     #   openvino
-openvino==2026.4.1
+openvino==2026.5.0
     # via IS-GOAT-BURNING (pyproject.toml)
 propcache==0.5.4
     # via
@@ -74,7 +74,7 @@ pydantic==2.14.4
     #   pydantic-settings
 pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
     # via IS-GOAT-BURNING (pyproject.toml)
 python-dotenv==1.2.4
     # via pydantic-settings
