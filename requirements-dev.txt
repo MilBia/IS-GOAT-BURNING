@@ -36,7 +36,7 @@ coverage[toml]==7.17.5
     #   pytest-cov
 coverage-badge==1.1.2
     # via IS-GOAT-BURNING (pyproject.toml)
-cryptography==50.0.2
+cryptography==51.0.0
     # via google-auth
 distlib==0.4.4
     # via virtualenv
